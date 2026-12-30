@@ -1,0 +1,6 @@
+{
+  "name": "Clearline",
+  "description": "Fast, zero-signup video calling with clean invite links and an optional private host assistant.",
+  "requestFramePermissions": ["camera", "microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
