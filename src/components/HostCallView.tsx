@@ -1,17 +1,9 @@
-import {useCallback, useRef, useState} from 'react';
+import {useCallback, useEffect, useRef, useState} from 'react';
 import {MessageSquare} from 'lucide-react';
-import {useSpeakerListening} from '../hooks/useSpeakerListening';
+import {type CallSpeaker, useRemoteClientCoach} from '../hooks/useRemoteClientCoach';
 import {useWebRTCCall} from '../hooks/useWebRTCCall';
-import {requestChatReply, requestCoachReply} from '../lib/aiClient';
-import type {
-  ChatMessage,
-  CoachEntry,
-  CopilotInputMode,
-  CopilotPanelSize,
-  CopilotSettings,
-  QuickActionType,
-  TranscriptEntry,
-} from '../types';
+import {requestAudioCoachReply} from '../lib/aiClient';
+import type {ChatMessage, CopilotSettings, TranscriptEntry} from '../types';
 import {HostCopilotPanel} from './HostCopilotPanel';
 import {StandaloneAIChat} from './StandaloneAIChat';
 import {VideoCallStage} from './VideoCallStage';
@@ -33,174 +25,123 @@ export function HostCallView({
   onOpenSettings,
   onLeaveCall,
 }: HostCallViewProps) {
-  const [panelSize, setPanelSize] = useState<CopilotPanelSize>('compact');
   const [showFullChat, setShowFullChat] = useState(false);
-  const [transcript, setTranscript] = useState<TranscriptEntry[]>([]);
-  const [coachEntries, setCoachEntries] = useState<CoachEntry[]>([]);
-  const [isCoachLoading, setIsCoachLoading] = useState(false);
+  const [suggestion, setSuggestion] = useState<{id: string; text: string} | null>(null);
+  const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [isLoading, setIsLoading] = useState(false);
+  const [activeSpeaker, setActiveSpeaker] = useState<CallSpeaker | null>(null);
 
-  const transcriptRef = useRef<TranscriptEntry[]>([]);
-  const coachEntriesRef = useRef<CoachEntry[]>([]);
   const settingsRef = useRef(settings);
   const briefingRef = useRef(chatMessages);
+  const conversationRef = useRef<TranscriptEntry[]>([]);
+  const lastReplyRef = useRef('');
+  const clientAbortRef = useRef<AbortController | null>(null);
+  const hostAbortRef = useRef<AbortController | null>(null);
 
-  transcriptRef.current = transcript;
-  coachEntriesRef.current = coachEntries;
   settingsRef.current = settings;
   briefingRef.current = chatMessages;
 
   const call = useWebRTCCall(roomCode);
 
-  const triggerCoach = useCallback(
-    async (params: {text: string; mode: CopilotInputMode; action?: QuickActionType}) => {
-      setIsCoachLoading(true);
-      const prevReply = coachEntriesRef.current[coachEntriesRef.current.length - 1]?.reply;
-      const result = await requestCoachReply({
-        text: params.text,
-        mode: params.mode,
-        action: params.action,
-        previousReply: prevReply,
-        transcript: transcriptRef.current,
-        briefing: briefingRef.current,
-        settings: settingsRef.current,
-      });
-
-      const entry: CoachEntry = {
-        id: `c_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-        kind: params.mode === 'ask_ai' && !params.action ? 'answer' : 'suggestion',
-        prompt: params.text,
-        reply: result.reply,
-        timestamp: Date.now(),
-        source: result.source,
-        fallbackReason: result.reason,
-        action: params.action,
-      };
-      setCoachEntries((prev) => [...prev.slice(-24), entry]);
-      setIsCoachLoading(false);
-    },
-    [],
-  );
-
-  const handleOtherSpoke = useCallback(
-    (text: string) => {
-      const item: TranscriptEntry = {
-        id: `t_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-        speaker: 'them',
-        text,
-        timestamp: Date.now(),
-      };
-      setTranscript((prev) => {
-        const next = [...prev.slice(-40), item];
-        transcriptRef.current = next;
-        return next;
-      });
-      void triggerCoach({text, mode: 'they_said'});
-    },
-    [triggerCoach],
-  );
-
-  const handleHostSpoke = useCallback((text: string) => {
-    const item: TranscriptEntry = {
-      id: `h_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-      speaker: 'host',
-      text,
-      timestamp: Date.now(),
+  useEffect(() => {
+    return () => {
+      clientAbortRef.current?.abort();
+      hostAbortRef.current?.abort();
     };
-    setTranscript((prev) => {
-      const next = [...prev.slice(-40), item];
-      transcriptRef.current = next;
-      return next;
-    });
   }, []);
 
-  const listening = useSpeakerListening({
-    enabled: Boolean(call.localStream && call.hasMic),
-    isMicMuted: !call.isAudioEnabled,
-    onOtherSpoke: handleOtherSpoke,
-    onHostSpoke: handleHostSpoke,
-  });
-
-  const handleStatusClick = () => {
-    if (listening.status === 'muted') {
-      call.toggleAudio();
-      return;
-    }
-    listening.togglePause();
-  };
-
-  const handleQuickAction = (action: QuickActionType) => {
-    const lastThem = [...transcriptRef.current].reverse().find((t) => t.speaker === 'them')?.text ?? '';
-    void triggerCoach({text: lastThem, mode: 'they_said', action});
-  };
-
-  const handleAskAI = useCallback(
-    async (text: string) => {
-      const userMsg: ChatMessage = {
-        id: `u_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-        role: 'user',
-        text,
-        timestamp: Date.now(),
-      };
-      const withUser = [...briefingRef.current, userMsg];
-      briefingRef.current = withUser;
-      onChatMessagesChange(withUser);
-      setIsCoachLoading(true);
-
-      const recentCallContext = transcriptRef.current.slice(-6);
-      const messagesForApi: ChatMessage[] =
-        recentCallContext.length > 0 && withUser.length === 1
-          ? [
-              ...withUser.slice(0, -1),
-              {
-                id: 'call_ctx',
-                role: 'user',
-                text: `[Recent live call context:\n${recentCallContext
-                  .map((t) => `${t.speaker === 'host' ? 'Me' : 'Client'}: ${t.text}`)
-                  .join('\n')}]\n\n${text}`,
-                timestamp: Date.now(),
-              },
-            ]
-          : withUser;
-
-      const result = await requestChatReply({
-        messages: messagesForApi,
-        settings: settingsRef.current,
-      });
-
-      const replyMsg: ChatMessage = {
-        id: `a_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-        role: 'assistant',
-        text: result.reply,
-        timestamp: Date.now(),
-        source: result.source,
-        fallbackReason: result.reason,
-      };
-      const finalChat = [...briefingRef.current, replyMsg];
-      briefingRef.current = finalChat;
-      onChatMessagesChange(finalChat);
-      setIsCoachLoading(false);
-    },
-    [onChatMessagesChange],
-  );
-
-  const handleSubmitInput = (text: string, mode: CopilotInputMode) => {
-    if (mode === 'ask_ai') {
-      void handleAskAI(text);
-      return;
-    }
-    const item: TranscriptEntry = {
-      id: `m_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-      speaker: 'them',
-      text,
+  const appendConversation = useCallback((speaker: CallSpeaker, text: string) => {
+    const clean = text.trim();
+    if (!clean) return;
+    const entry: TranscriptEntry = {
+      id: `${speaker}_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      speaker: speaker === 'host' ? 'host' : 'them',
+      text: clean,
       timestamp: Date.now(),
     };
-    setTranscript((prev) => {
-      const next = [...prev.slice(-40), item];
-      transcriptRef.current = next;
-      return next;
-    });
-    void triggerCoach({text, mode});
-  };
+    conversationRef.current = [...conversationRef.current.slice(-20), entry];
+  }, []);
+
+  // Passively listens to BOTH streams separately (host on localStream, client on remoteStream).
+  // Never touches SpeechRecognition or AudioContext.destination, so zero screech and zero speaker mix-ups.
+  const handleUtterance = useCallback(
+    async (speaker: CallSpeaker, audioBase64: string, mimeType: string) => {
+      if (speaker === 'host') {
+        hostAbortRef.current?.abort();
+        const controller = new AbortController();
+        hostAbortRef.current = controller;
+
+        const result = await requestAudioCoachReply({
+          speaker: 'host',
+          audioBase64,
+          mimeType,
+          conversation: conversationRef.current,
+          briefing: briefingRef.current,
+          settings: settingsRef.current,
+          signal: controller.signal,
+        });
+
+        if (controller.signal.aborted) return;
+        if (result.transcript) {
+          appendConversation('host', result.transcript);
+        }
+        return;
+      }
+
+      // Client spoke: cancel any stale client request and generate one fresh suggested reply
+      clientAbortRef.current?.abort();
+      const controller = new AbortController();
+      clientAbortRef.current = controller;
+
+      setIsLoading(true);
+      setErrorMessage(null);
+
+      const result = await requestAudioCoachReply({
+        speaker: 'client',
+        audioBase64,
+        mimeType,
+        previousReply: lastReplyRef.current || undefined,
+        conversation: conversationRef.current,
+        briefing: briefingRef.current,
+        settings: settingsRef.current,
+        signal: controller.signal,
+      });
+
+      if (controller.signal.aborted) return;
+      setIsLoading(false);
+
+      if (result.transcript) {
+        appendConversation('client', result.transcript);
+      }
+
+      if (result.silent) {
+        return;
+      }
+
+      if (result.source === 'ai' && result.reply) {
+        lastReplyRef.current = result.reply;
+        setSuggestion({
+          id: `s_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+          text: result.reply,
+        });
+        setErrorMessage(null);
+      } else if (result.reason) {
+        setErrorMessage(result.reason);
+      }
+    },
+    [appendConversation],
+  );
+
+  useRemoteClientCoach({
+    remoteStream: call.remoteStream,
+    localStream: call.localStream,
+    isHostMicMuted: !call.isAudioEnabled,
+    enabled: call.connectionState === 'connected',
+    onUtterance: (speaker, b64, mime) => {
+      void handleUtterance(speaker, b64, mime);
+    },
+    onActiveSpeakerChange: setActiveSpeaker,
+  });
 
   return (
     <div className="relative h-dvh w-full overflow-hidden bg-[#07090D]">
@@ -238,26 +179,13 @@ export function HostCallView({
         }
       />
 
-      {/* Private draggable Liquid Glass AI coach overlay */}
+      {/* Minimal display-only floating Liquid Glass AI reply card */}
       <HostCopilotPanel
-        size={panelSize}
-        onSizeChange={setPanelSize}
-        listeningStatus={listening.status}
-        isHostSpeaking={listening.isHostSpeaking}
-        inGraceWindow={listening.inGraceWindow}
-        interimText={listening.interimText}
-        interimSpeaker={listening.interimSpeaker}
-        isSpeechSupported={listening.isSupported}
-        onStatusClick={handleStatusClick}
-        onToggleHostSpeaking={listening.toggleHostSpeaking}
-        coachEntries={coachEntries}
-        chatMessages={chatMessages}
-        transcript={transcript}
-        isLoading={isCoachLoading}
-        onQuickAction={handleQuickAction}
-        onSubmitInput={handleSubmitInput}
-        onOpenFullChat={() => setShowFullChat(true)}
-        onOpenSettings={onOpenSettings}
+        suggestion={suggestion}
+        errorMessage={errorMessage}
+        isLoading={isLoading}
+        isConnected={call.connectionState === 'connected'}
+        activeSpeaker={activeSpeaker}
       />
 
       {/* Full-screen AI chat overlay (keeps live video call & WebRTC running seamlessly) */}

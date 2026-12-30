@@ -207,7 +207,7 @@ export function useWebRTCCall(roomCode: string | null) {
           audio: {
             echoCancellation: true,
             noiseSuppression: true,
-            autoGainControl: true,
+            autoGainControl: false,
           },
         });
       } catch {
@@ -216,7 +216,7 @@ export function useWebRTCCall(roomCode: string | null) {
             audio: {
               echoCancellation: true,
               noiseSuppression: true,
-              autoGainControl: true,
+              autoGainControl: false,
             },
             video: false,
           });
@@ -274,14 +274,14 @@ export function useWebRTCCall(roomCode: string | null) {
       conn.on('stream', (incomingStream) => {
         if (mountedRef.current) {
           pcRef.current = conn.peerConnection ?? pcRef.current;
-          // Ensure live local audio track is attached to the peer connection
+          // Only attach local audio if sender is missing or dead to avoid resetting live audio
           const localAudio = localStreamRef.current?.getAudioTracks()[0];
-          if (localAudio && conn.peerConnection) {
+          if (localAudio && localAudio.readyState === 'live' && conn.peerConnection) {
             localAudio.enabled = audioEnabledRef.current;
             const audioSender = conn.peerConnection
               .getSenders()
               .find((s) => s.track?.kind === 'audio');
-            if (audioSender && audioSender.track !== localAudio) {
+            if (audioSender && (!audioSender.track || audioSender.track.readyState !== 'live')) {
               void audioSender.replaceTrack(localAudio).catch(() => {});
             }
           }
@@ -575,7 +575,7 @@ export function useWebRTCCall(roomCode: string | null) {
                 audio: {
                   echoCancellation: true,
                   noiseSuppression: true,
-                  autoGainControl: true,
+                  autoGainControl: false,
                 },
                 video: false,
               })

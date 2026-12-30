@@ -187,7 +187,14 @@ function localFallbackChat(prompt: string, turnCount = 1): string {
 }
 
 const app = express();
-app.use(express.json({limit: '256kb'}));
+const defaultJsonParser = express.json({limit: '256kb'});
+app.use((req, res, next) => {
+  if (req.path === '/api/ai/coach-audio') {
+    next();
+    return;
+  }
+  defaultJsonParser(req, res, next);
+});
 
 app.get('/api/health', (_req, res) => {
   res.json({
@@ -288,6 +295,181 @@ app.post('/api/ai/coach', async (req, res) => {
     res.json({
       reply: localFallbackCoach(text, mode, settings, action, previousReply),
       source: 'fallback',
+      reason: classified.detail,
+    });
+  }
+});
+
+const ALLOWED_AUDIO_MIMES = new Set([
+  'audio/webm',
+  'audio/mp4',
+  'audio/ogg',
+  'audio/wav',
+  'audio/mpeg',
+  'audio/aac',
+]);
+
+app.post('/api/ai/coach-audio', express.json({limit: '4mb'}), async (req, res) => {
+  const speaker: 'host' | 'client' = req.body?.speaker === 'host' ? 'host' : 'client';
+  const audioBase64 = typeof req.body?.audioBase64 === 'string' ? req.body.audioBase64.trim() : '';
+  const rawMime =
+    typeof req.body?.mimeType === 'string'
+      ? req.body.mimeType.split(';')[0].trim().toLowerCase()
+      : 'audio/webm';
+  const mimeType = ALLOWED_AUDIO_MIMES.has(rawMime) ? rawMime : 'audio/webm';
+  const previousReply = safeString(req.body?.previousReply, 600);
+  const settings = normalizeSettings(req.body?.settings);
+
+  if (!audioBase64 || audioBase64.length > 3_500_000) {
+    res.status(400).json({error: 'Invalid audio payload.'});
+    return;
+  }
+
+  if (!ai) {
+    res.json({
+      silent: false,
+      speaker,
+      source: 'error',
+      reason: 'GEMINI_API_KEY not found on server.',
+    });
+    return;
+  }
+
+  const rawConversation: unknown[] = Array.isArray(req.body?.conversation)
+    ? req.body.conversation
+    : [];
+  const conversationLines: string[] = rawConversation
+    .slice(-12)
+    .map((entry: unknown) => {
+      if (!entry || typeof entry !== 'object') return null;
+      const e = entry as {speaker?: unknown; text?: unknown};
+      const label = e.speaker === 'host' ? 'Host (me)' : 'Client';
+      const line = safeString(e.text, 400);
+      return line ? `${label}: ${line}` : null;
+    })
+    .filter((line: string | null): line is string => Boolean(line));
+
+  const rawBriefing: unknown[] = Array.isArray(req.body?.briefing) ? req.body.briefing : [];
+  const briefingLines: string[] = rawBriefing
+    .slice(-8)
+    .map((entry: unknown) => {
+      if (!entry || typeof entry !== 'object') return null;
+      const e = entry as {role?: unknown; text?: unknown};
+      const role = e.role === 'assistant' ? 'Coach' : 'Host';
+      const line = safeString(e.text, 350);
+      return line ? `${role}: ${line}` : null;
+    })
+    .filter((line: string | null): line is string => Boolean(line));
+
+  try {
+    if (speaker === 'host') {
+      const interaction = await ai.interactions.create({
+        model: 'gemini-3.5-flash-lite',
+        input: [
+          {type: 'audio', mime_type: mimeType, data: audioBase64},
+          {
+            type: 'text',
+            text: 'Transcribe concisely what the HOST just said in this clip. If it is silence, noise, or meaningless filler, reply with exactly: [SILENT]',
+          },
+        ],
+        system_instruction:
+          'Output ONLY the spoken words verbatim (no labels, no quotes, no commentary). If silent/noise/unintelligible, output exactly: [SILENT]',
+        generation_config: {thinking_level: 'minimal'},
+        store: false,
+      });
+
+      const transcript = interaction.output_text ? stripOuterQuotes(interaction.output_text) : '';
+      if (!transcript || /^\[?\s*silent\s*\]?\.?$/i.test(transcript)) {
+        res.json({silent: true, speaker: 'host', source: 'ai'});
+        return;
+      }
+
+      res.json({silent: true, speaker: 'host', transcript, source: 'ai'});
+      return;
+    }
+
+    const systemParts = [
+      'You are a fast private live-call teleprompter whispering to the host.',
+      'The audio clip contains ONLY the CLIENT speaking right now.',
+      'You also receive what the Host (me) and Client said earlier so your suggested reply continues naturally and never repeats what the host already said.',
+      'If the clip is silence, noise, coughing, breathing, or just a meaningless sound ("uh", "mm", "yeah"), return {"silent": true, "transcript": "", "reply": ""}.',
+      'Otherwise return {"silent": false, "transcript": "<short summary of what client said>", "reply": "<ONLY the exact natural words the host should say out loud next, 1 short sentence or 2 very short sentences max, no quotes, no labels>"}.',
+      buildToneGuidance(settings.tone),
+    ];
+    if (settings.goal) systemParts.push(`Host goal: ${settings.goal}`);
+    if (settings.offerDetails) systemParts.push(`Offer / context: ${settings.offerDetails}`);
+    if (settings.commonObjections) systemParts.push(`Common objections: ${settings.commonObjections}`);
+
+    const promptLines: string[] = [];
+    if (briefingLines.length > 0) {
+      promptLines.push(`Briefing notes:\n${briefingLines.join('\n')}`);
+    }
+    if (conversationLines.length > 0) {
+      promptLines.push(`Conversation so far:\n${conversationLines.join('\n')}`);
+    }
+    if (previousReply) {
+      promptLines.push(`Last suggested line: "${previousReply}"`);
+    }
+    promptLines.push('Analyze the client clip and return JSON.');
+
+    const interaction = await ai.interactions.create({
+      model: 'gemini-3.5-flash-lite',
+      input: [
+        {type: 'audio', mime_type: mimeType, data: audioBase64},
+        {type: 'text', text: promptLines.join('\n\n')},
+      ],
+      system_instruction: systemParts.join('\n'),
+      generation_config: {thinking_level: 'minimal'},
+      response_format: {
+        type: 'text',
+        mime_type: 'application/json',
+        schema: {
+          type: 'object',
+          properties: {
+            silent: {type: 'boolean'},
+            transcript: {type: 'string'},
+            reply: {type: 'string'},
+          },
+          required: ['silent', 'transcript', 'reply'],
+        },
+      },
+      store: false,
+    });
+
+    const jsonText = interaction.output_text?.trim();
+    if (!jsonText) {
+      res.json({silent: true, speaker: 'client', source: 'ai'});
+      return;
+    }
+
+    const parsed = JSON.parse(jsonText) as {silent?: boolean; transcript?: string; reply?: string};
+    const reply = parsed.reply ? stripOuterQuotes(parsed.reply) : '';
+    const transcript = parsed.transcript ? safeString(parsed.transcript, 400) : '';
+
+    if (parsed.silent || !reply || /^\[?\s*silent\s*\]?\.?$/i.test(reply)) {
+      res.json({
+        silent: true,
+        speaker: 'client',
+        transcript: transcript || undefined,
+        source: 'ai',
+      });
+      return;
+    }
+
+    res.json({
+      silent: false,
+      speaker: 'client',
+      transcript: transcript || undefined,
+      reply,
+      source: 'ai',
+    });
+  } catch (err) {
+    const classified = classifyApiError(err);
+    console.error('Coach audio API error:', classified.code);
+    res.json({
+      silent: false,
+      speaker,
+      source: 'error',
       reason: classified.detail,
     });
   }
