@@ -90,18 +90,15 @@ export function buildFallbackCoachReply(params: {
 
 export function buildFallbackChatReply(prompt: string, settings: CopilotSettings): string {
   const lower = prompt.toLowerCase();
+  if (/^(hi|hey|hello|yo|sup|what's up|how are you)/.test(lower.trim())) {
+    return "Hey! Good to talk with you. Note that I'm in offline mode right now because the live AI service wasn't reached—once connected, we can chat freely about anything.";
+  }
   if (lower.includes('roleplay') || lower.includes('practice')) {
-    return "Let's run a quick practice round. I'll play the other person.\n\n\"Honestly, this looks interesting, I'm just not sure the timing or price makes sense right now.\"\n\nHow would you respond? Keep it under two sentences.";
+    return "I'd love to roleplay with you. Once the live AI connection is active, we can go back and forth naturally—tell me who I should play and how tough to be.";
   }
   if (lower.includes('opener') || lower.includes('start the call')) {
     const goal = settings.goal.trim() || 'deciding on a clear next step';
-    return `Here are two calm openers:\n\n1. "Thanks for jumping on—before we dive in, what would make this call a clear win for you?"\n2. "I’ll keep this tight. Let’s look at where you’re at now and see if ${goal} makes sense today."`;
+    return `Here are a couple of relaxed openers you can tweak:\n\n- "Thanks for jumping on—what would make this call a clear win for you?"\n- "I'll keep this tight. Let's look at where you're at and see if ${goal} makes sense today."`;
   }
-  if (lower.includes('objection') || lower.includes('too expensive') || lower.includes('price')) {
-    return 'Try this calm two-step line:\n\n"Fair enough—nobody wants to overspend. If we set price aside for one second, do you feel like this actually solves the problem you described?"';
-  }
-  if (lower.includes('rewrite') || lower.includes('shorter')) {
-    return 'Cut the wind-up and lead with the point. One clean option:\n\n"Totally fair. Let’s start small so it’s easy to test, and we can expand once you see it working."';
-  }
-  return 'Offline coaching mode is active right now, so here is a practical framework you can use:\n\n1. Acknowledge their exact words briefly.\n2. Give one direct, calm sentence with no fluff.\n3. Pause and let them respond before offering the next step.';
+  return "I'm currently in offline fallback mode because the live AI request didn't complete. Check the note below this message to see why.";
 }

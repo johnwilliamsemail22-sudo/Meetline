@@ -1,4 +1,5 @@
 import {useCallback, useEffect, useRef, useState} from 'react';
+import Peer, {type DataConnection, type MediaConnection} from 'peerjs';
 
 export type CallConnectionState = 'connecting' | 'waiting' | 'connected' | 'reconnecting' | 'room_full';
 
@@ -14,6 +15,19 @@ const RTC_CONFIG: RTCConfiguration = {
     {urls: 'stun:stun1.l.google.com:19302'},
   ],
 };
+
+function createEmptyReceiveStream(): MediaStream {
+  try {
+    const ctx = new AudioContext();
+    const dst = ctx.createMediaStreamDestination();
+    dst.stream.getAudioTracks().forEach((t) => {
+      t.enabled = false;
+    });
+    return dst.stream;
+  } catch {
+    return new MediaStream();
+  }
+}
 
 export function useWebRTCCall(roomCode: string | null) {
   const [localStream, setLocalStream] = useState<MediaStream | null>(null);
@@ -34,6 +48,9 @@ export function useWebRTCCall(roomCode: string | null) {
   const [callSeconds, setCallSeconds] = useState(0);
 
   const wsRef = useRef<WebSocket | null>(null);
+  const peerRef = useRef<Peer | null>(null);
+  const mediaConnRef = useRef<MediaConnection | null>(null);
+  const dataConnRef = useRef<DataConnection | null>(null);
   const pcRef = useRef<RTCPeerConnection | null>(null);
   const localStreamRef = useRef<MediaStream | null>(null);
   const cameraTrackRef = useRef<MediaStreamTrack | null>(null);
@@ -45,6 +62,7 @@ export function useWebRTCCall(roomCode: string | null) {
   const videoEnabledRef = useRef(true);
   const screenSharingRef = useRef(false);
   const reconnectTimerRef = useRef<number | null>(null);
+  const wsFallbackTimerRef = useRef<number | null>(null);
 
   const sendSignal = useCallback((payload: Record<string, unknown>) => {
     const ws = wsRef.current;
@@ -54,20 +72,37 @@ export function useWebRTCCall(roomCode: string | null) {
   }, []);
 
   const broadcastMediaState = useCallback(() => {
-    sendSignal({
+    const statePayload = {
       type: 'media-state',
       audioEnabled: audioEnabledRef.current,
       videoEnabled: videoEnabledRef.current,
       screenSharing: screenSharingRef.current,
-    });
+    };
+    sendSignal(statePayload);
+    const dc = dataConnRef.current;
+    if (dc && dc.open) {
+      dc.send(statePayload);
+    }
   }, [sendSignal]);
 
   const closePeerConnection = useCallback(() => {
+    if (mediaConnRef.current) {
+      mediaConnRef.current.close();
+      mediaConnRef.current = null;
+    }
+    if (dataConnRef.current) {
+      dataConnRef.current.close();
+      dataConnRef.current = null;
+    }
     if (pcRef.current) {
       pcRef.current.onicecandidate = null;
       pcRef.current.ontrack = null;
       pcRef.current.onconnectionstatechange = null;
-      pcRef.current.close();
+      try {
+        pcRef.current.close();
+      } catch {
+        // ignore if already closed by PeerJS
+      }
       pcRef.current = null;
     }
     remotePeerIdRef.current = null;
@@ -77,7 +112,7 @@ export function useWebRTCCall(roomCode: string | null) {
     }
   }, []);
 
-  const createPeerConnection = useCallback(
+  const createWSPeerConnection = useCallback(
     (targetPeerId: string) => {
       closePeerConnection();
       remotePeerIdRef.current = targetPeerId;
@@ -133,7 +168,7 @@ export function useWebRTCCall(roomCode: string | null) {
     [closePeerConnection, sendSignal],
   );
 
-  // Call timer runs from when room is active
+  // Call timer runs while room is active
   useEffect(() => {
     if (!roomCode) return;
     setCallSeconds(0);
@@ -143,12 +178,14 @@ export function useWebRTCCall(roomCode: string | null) {
     return () => window.clearInterval(id);
   }, [roomCode]);
 
-  // Acquire local media & connect signaling WebSocket
+  // Acquire local media & connect signaling (WebSocket first, auto-fallback to PeerJS on Vercel/serverless)
   useEffect(() => {
     if (!roomCode) return;
     mountedRef.current = true;
     let activeStream: MediaStream | null = null;
     let closedByCleanup = false;
+    let usingPeerJS = false;
+    const normalizedCode = roomCode.toLowerCase().replace(/[^a-z0-9]/g, '');
 
     const initLocalMedia = async () => {
       if (!navigator.mediaDevices?.getUserMedia) {
@@ -163,13 +200,11 @@ export function useWebRTCCall(roomCode: string | null) {
       }
 
       try {
-        const s = await navigator.mediaDevices.getUserMedia({
+        return await navigator.mediaDevices.getUserMedia({
           video: {facingMode: 'user', width: {ideal: 1280}, height: {ideal: 720}},
           audio: {echoCancellation: true, noiseSuppression: true},
         });
-        return s;
       } catch {
-        // Fallback: audio only
         try {
           const audioOnly = await navigator.mediaDevices.getUserMedia({audio: true, video: false});
           if (mountedRef.current) {
@@ -194,18 +229,185 @@ export function useWebRTCCall(roomCode: string | null) {
       }
     };
 
-    const connectWS = () => {
+    const wireDataConnection = (conn: DataConnection) => {
+      dataConnRef.current = conn;
+      conn.on('open', () => {
+        broadcastMediaState();
+      });
+      conn.on('data', (raw) => {
+        if (!raw || typeof raw !== 'object') return;
+        const msg = raw as Record<string, unknown>;
+        if (msg.type === 'media-state' && mountedRef.current) {
+          setRemoteMediaState({
+            audioEnabled: Boolean(msg.audioEnabled),
+            videoEnabled: Boolean(msg.videoEnabled),
+            screenSharing: Boolean(msg.screenSharing),
+          });
+        } else if (msg.type === 'leave' && mountedRef.current) {
+          closePeerConnection();
+          setRemoteMediaState({audioEnabled: true, videoEnabled: true, screenSharing: false});
+          setConnectionState('waiting');
+        }
+      });
+      conn.on('close', () => {
+        if (dataConnRef.current === conn) dataConnRef.current = null;
+      });
+    };
+
+    const wireMediaConnection = (conn: MediaConnection) => {
+      mediaConnRef.current = conn;
+      pcRef.current = conn.peerConnection ?? null;
+
+      conn.on('stream', (incomingStream) => {
+        if (mountedRef.current) {
+          pcRef.current = conn.peerConnection ?? pcRef.current;
+          setRemoteStream(incomingStream);
+          setConnectionState('connected');
+          broadcastMediaState();
+        }
+      });
+
+      conn.on('close', () => {
+        if (!mountedRef.current || closedByCleanup) return;
+        if (mediaConnRef.current === conn) {
+          mediaConnRef.current = null;
+          pcRef.current = null;
+          setRemoteStream(null);
+          setRemoteMediaState({audioEnabled: true, videoEnabled: true, screenSharing: false});
+          setConnectionState('waiting');
+        }
+      });
+
+      conn.on('error', () => {
+        if (mountedRef.current && !closedByCleanup) {
+          setConnectionState('reconnecting');
+        }
+      });
+    };
+
+    const startPeerJSSignaling = (slot: 'a' | 'b') => {
       if (closedByCleanup) return;
+      usingPeerJS = true;
+
+      if (wsRef.current) {
+        wsRef.current.onclose = null;
+        wsRef.current.onerror = null;
+        wsRef.current.close();
+        wsRef.current = null;
+      }
+      if (peerRef.current) {
+        peerRef.current.destroy();
+        peerRef.current = null;
+      }
+
+      const myId = `ml-${normalizedCode}-${slot}`;
+      const peer = new Peer(myId, {
+        config: RTC_CONFIG,
+        debug: 0,
+      });
+      peerRef.current = peer;
+
+      peer.on('open', () => {
+        if (closedByCleanup) return;
+        if (slot === 'a') {
+          if (mountedRef.current) setConnectionState('waiting');
+        } else {
+          const targetId = `ml-${normalizedCode}-a`;
+          if (mountedRef.current) setConnectionState('connecting');
+          const outgoingStream = localStreamRef.current ?? createEmptyReceiveStream();
+          const dataConn = peer.connect(targetId, {reliable: true});
+          wireDataConnection(dataConn);
+          const mediaConn = peer.call(targetId, outgoingStream);
+          if (mediaConn) {
+            wireMediaConnection(mediaConn);
+          }
+        }
+      });
+
+      peer.on('connection', (conn) => {
+        if (closedByCleanup) return;
+        wireDataConnection(conn);
+      });
+
+      peer.on('call', (incomingCall) => {
+        if (closedByCleanup) return;
+        const answerStream = localStreamRef.current ?? createEmptyReceiveStream();
+        incomingCall.answer(answerStream);
+        wireMediaConnection(incomingCall);
+      });
+
+      peer.on('error', (err) => {
+        if (closedByCleanup) return;
+        if (err.type === 'unavailable-id') {
+          peer.destroy();
+          peerRef.current = null;
+          if (slot === 'a') {
+            startPeerJSSignaling('b');
+          } else if (mountedRef.current) {
+            setConnectionState('room_full');
+          }
+          return;
+        }
+        if (err.type === 'peer-unavailable' && slot === 'b') {
+          // Slot A disconnected during join; become Slot A and wait cleanly
+          peer.destroy();
+          peerRef.current = null;
+          startPeerJSSignaling('a');
+          return;
+        }
+        if (mountedRef.current) {
+          setConnectionState((prev) => (prev === 'connected' ? 'reconnecting' : prev));
+        }
+      });
+
+      peer.on('disconnected', () => {
+        if (!closedByCleanup && !peer.destroyed) {
+          try {
+            peer.reconnect();
+          } catch {
+            // ignore
+          }
+        }
+      });
+    };
+
+    const connectWS = () => {
+      if (closedByCleanup || usingPeerJS) return;
+
+      const customWsUrl = import.meta.env.VITE_SIGNALING_WS_URL as string | undefined;
+      const isVercelHost = /\.vercel\.app$/i.test(window.location.hostname);
+
+      // On Vercel deployments without a custom WebSocket URL, go straight to serverless PeerJS signaling
+      if (isVercelHost && !customWsUrl) {
+        startPeerJSSignaling('a');
+        return;
+      }
+
       const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-      const ws = new WebSocket(`${protocol}//${window.location.host}/ws`);
+      const wsUrl = customWsUrl?.trim() || `${protocol}//${window.location.host}/ws`;
+      let wsOpened = false;
+
+      const ws = new WebSocket(wsUrl);
       wsRef.current = ws;
 
+      // If /ws doesn't open quickly (e.g. custom domain hosted on Vercel), fall back to PeerJS automatically
+      wsFallbackTimerRef.current = window.setTimeout(() => {
+        if (!wsOpened && !closedByCleanup && !usingPeerJS) {
+          startPeerJSSignaling('a');
+        }
+      }, 2500);
+
       ws.onopen = () => {
+        wsOpened = true;
+        if (wsFallbackTimerRef.current) {
+          window.clearTimeout(wsFallbackTimerRef.current);
+          wsFallbackTimerRef.current = null;
+        }
         if (closedByCleanup) {
           ws.close();
           return;
         }
-        ws.send(JSON.stringify({type: 'join', room: roomCode}));
+        ws.send(JSON.stringify({type: 'join', room: normalizedCode}));
       };
 
       ws.onmessage = async (event) => {
@@ -229,7 +431,7 @@ export function useWebRTCCall(roomCode: string | null) {
             if (mountedRef.current) setConnectionState('waiting');
           } else {
             const targetId = existing[0];
-            const pc = createPeerConnection(targetId);
+            const pc = createWSPeerConnection(targetId);
             broadcastMediaState();
             try {
               const offer = await pc.createOffer({offerToReceiveAudio: true, offerToReceiveVideo: true});
@@ -245,7 +447,7 @@ export function useWebRTCCall(roomCode: string | null) {
         if (type === 'peer-joined') {
           const newPeerId = msg.peerId as string;
           if (newPeerId) {
-            createPeerConnection(newPeerId);
+            createWSPeerConnection(newPeerId);
             broadcastMediaState();
             if (mountedRef.current) setConnectionState('connecting');
           }
@@ -279,13 +481,12 @@ export function useWebRTCCall(roomCode: string | null) {
 
           let pc = pcRef.current;
           if (!pc || remotePeerIdRef.current !== from) {
-            pc = createPeerConnection(from);
+            pc = createWSPeerConnection(from);
           }
 
           try {
             if (data.sdp) {
               await pc.setRemoteDescription(new RTCSessionDescription(data.sdp));
-              // Flush any queued ICE candidates
               for (const cand of pendingCandidatesRef.current) {
                 try {
                   await pc.addIceCandidate(new RTCIceCandidate(cand));
@@ -314,8 +515,18 @@ export function useWebRTCCall(roomCode: string | null) {
         }
       };
 
+      ws.onerror = () => {
+        if (!wsOpened && !closedByCleanup && !usingPeerJS && !customWsUrl) {
+          startPeerJSSignaling('a');
+        }
+      };
+
       ws.onclose = () => {
-        if (closedByCleanup) return;
+        if (closedByCleanup || usingPeerJS) return;
+        if (!wsOpened && !customWsUrl) {
+          startPeerJSSignaling('a');
+          return;
+        }
         if (mountedRef.current) {
           setConnectionState((prev) => (prev === 'room_full' ? prev : 'reconnecting'));
         }
@@ -340,8 +551,14 @@ export function useWebRTCCall(roomCode: string | null) {
     return () => {
       closedByCleanup = true;
       mountedRef.current = false;
-      if (reconnectTimerRef.current) {
-        window.clearTimeout(reconnectTimerRef.current);
+      if (reconnectTimerRef.current) window.clearTimeout(reconnectTimerRef.current);
+      if (wsFallbackTimerRef.current) window.clearTimeout(wsFallbackTimerRef.current);
+      if (dataConnRef.current?.open) {
+        try {
+          dataConnRef.current.send({type: 'leave'});
+        } catch {
+          // ignore
+        }
       }
       if (wsRef.current) {
         if (wsRef.current.readyState === WebSocket.OPEN) {
@@ -351,13 +568,17 @@ export function useWebRTCCall(roomCode: string | null) {
         wsRef.current = null;
       }
       closePeerConnection();
+      if (peerRef.current) {
+        peerRef.current.destroy();
+        peerRef.current = null;
+      }
       screenStreamRef.current?.getTracks().forEach((t) => t.stop());
       screenStreamRef.current = null;
       localStreamRef.current?.getTracks().forEach((t) => t.stop());
       localStreamRef.current = null;
       cameraTrackRef.current = null;
     };
-  }, [roomCode, createPeerConnection, closePeerConnection, sendSignal, broadcastMediaState]);
+  }, [roomCode, createWSPeerConnection, closePeerConnection, sendSignal, broadcastMediaState]);
 
   const toggleAudio = useCallback(() => {
     const stream = localStreamRef.current;
@@ -413,7 +634,7 @@ export function useWebRTCCall(roomCode: string | null) {
       }
 
       cameraTrackRef.current = newTrack;
-      const pc = pcRef.current;
+      const pc = mediaConnRef.current?.peerConnection ?? pcRef.current;
       if (pc) {
         const sender = pc.getSenders().find((s) => s.track?.kind === 'video');
         if (sender) {
@@ -437,7 +658,7 @@ export function useWebRTCCall(roomCode: string | null) {
     setIsScreenSharing(false);
 
     const camTrack = cameraTrackRef.current;
-    const pc = pcRef.current;
+    const pc = mediaConnRef.current?.peerConnection ?? pcRef.current;
     if (camTrack) {
       camTrack.enabled = videoEnabledRef.current;
       if (pc) {
@@ -476,7 +697,7 @@ export function useWebRTCCall(roomCode: string | null) {
       screenSharingRef.current = true;
       setIsScreenSharing(true);
 
-      const pc = pcRef.current;
+      const pc = mediaConnRef.current?.peerConnection ?? pcRef.current;
       if (pc) {
         const sender = pc.getSenders().find((s) => s.track?.kind === 'video');
         if (sender) {

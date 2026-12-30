@@ -2,7 +2,7 @@ import {useCallback, useRef, useState} from 'react';
 import {MessageSquare} from 'lucide-react';
 import {useSpeakerListening} from '../hooks/useSpeakerListening';
 import {useWebRTCCall} from '../hooks/useWebRTCCall';
-import {requestCoachReply} from '../lib/aiClient';
+import {requestChatReply, requestCoachReply} from '../lib/aiClient';
 import type {
   ChatMessage,
   CoachEntry,
@@ -72,6 +72,7 @@ export function HostCallView({
         reply: result.reply,
         timestamp: Date.now(),
         source: result.source,
+        fallbackReason: result.reason,
         action: params.action,
       };
       setCoachEntries((prev) => [...prev.slice(-24), entry]);
@@ -132,20 +133,72 @@ export function HostCallView({
     void triggerCoach({text: lastThem, mode: 'they_said', action});
   };
 
-  const handleSubmitInput = (text: string, mode: CopilotInputMode) => {
-    if (mode === 'they_said') {
-      const item: TranscriptEntry = {
-        id: `m_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-        speaker: 'them',
+  const handleAskAI = useCallback(
+    async (text: string) => {
+      const userMsg: ChatMessage = {
+        id: `u_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        role: 'user',
         text,
         timestamp: Date.now(),
       };
-      setTranscript((prev) => {
-        const next = [...prev.slice(-40), item];
-        transcriptRef.current = next;
-        return next;
+      const withUser = [...briefingRef.current, userMsg];
+      briefingRef.current = withUser;
+      onChatMessagesChange(withUser);
+      setIsCoachLoading(true);
+
+      const recentCallContext = transcriptRef.current.slice(-6);
+      const messagesForApi: ChatMessage[] =
+        recentCallContext.length > 0 && withUser.length === 1
+          ? [
+              ...withUser.slice(0, -1),
+              {
+                id: 'call_ctx',
+                role: 'user',
+                text: `[Recent live call context:\n${recentCallContext
+                  .map((t) => `${t.speaker === 'host' ? 'Me' : 'Client'}: ${t.text}`)
+                  .join('\n')}]\n\n${text}`,
+                timestamp: Date.now(),
+              },
+            ]
+          : withUser;
+
+      const result = await requestChatReply({
+        messages: messagesForApi,
+        settings: settingsRef.current,
       });
+
+      const replyMsg: ChatMessage = {
+        id: `a_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        role: 'assistant',
+        text: result.reply,
+        timestamp: Date.now(),
+        source: result.source,
+        fallbackReason: result.reason,
+      };
+      const finalChat = [...briefingRef.current, replyMsg];
+      briefingRef.current = finalChat;
+      onChatMessagesChange(finalChat);
+      setIsCoachLoading(false);
+    },
+    [onChatMessagesChange],
+  );
+
+  const handleSubmitInput = (text: string, mode: CopilotInputMode) => {
+    if (mode === 'ask_ai') {
+      void handleAskAI(text);
+      return;
     }
+    const item: TranscriptEntry = {
+      id: `m_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      speaker: 'them',
+      text,
+      timestamp: Date.now(),
+    };
+    setTranscript((prev) => {
+      const next = [...prev.slice(-40), item];
+      transcriptRef.current = next;
+      return next;
+    });
     void triggerCoach({text, mode});
   };
 
@@ -201,6 +254,7 @@ export function HostCallView({
         onStartHold={listening.startHold}
         onEndHold={listening.endHold}
         coachEntries={coachEntries}
+        chatMessages={chatMessages}
         transcript={transcript}
         isLoading={isCoachLoading}
         onQuickAction={handleQuickAction}

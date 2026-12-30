@@ -21,6 +21,7 @@ export interface ChatMessage {
   text: string;
   timestamp: number;
   source?: 'ai' | 'fallback';
+  fallbackReason?: string;
 }
 
 export interface TranscriptEntry {
@@ -37,6 +38,7 @@ export interface CoachEntry {
   reply: string;
   timestamp: number;
   source: 'ai' | 'fallback';
+  fallbackReason?: string;
   action?: QuickActionType;
 }
 

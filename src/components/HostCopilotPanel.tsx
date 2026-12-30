@@ -12,6 +12,7 @@ import {
   SlidersHorizontal,
 } from 'lucide-react';
 import type {
+  ChatMessage,
   CoachEntry,
   CopilotInputMode,
   CopilotPanelSize,
@@ -33,6 +34,7 @@ interface HostCopilotPanelProps {
   onStartHold: () => void;
   onEndHold: () => void;
   coachEntries: CoachEntry[];
+  chatMessages: ChatMessage[];
   transcript: TranscriptEntry[];
   isLoading: boolean;
   onQuickAction: (action: QuickActionType) => void;
@@ -91,6 +93,7 @@ export function HostCopilotPanel({
   onStartHold,
   onEndHold,
   coachEntries,
+  chatMessages,
   transcript,
   isLoading,
   onQuickAction,
@@ -106,6 +109,18 @@ export function HostCopilotPanel({
     typeof window !== 'undefined' ? window.innerWidth >= 1024 : true,
   );
   const dragStateRef = useRef<{startCoord: number; startSize: number} | null>(null);
+  const threadEndRef = useRef<HTMLDivElement | null>(null);
+
+  const latestSuggestion =
+    [...coachEntries].reverse().find((e) => e.kind === 'suggestion') ??
+    coachEntries[coachEntries.length - 1] ??
+    null;
+
+  useEffect(() => {
+    if (mode === 'ask_ai') {
+      threadEndRef.current?.scrollIntoView({behavior: 'smooth'});
+    }
+  }, [mode, chatMessages.length, isLoading]);
 
   useEffect(() => {
     const mq = window.matchMedia('(min-width: 1024px)');
@@ -115,7 +130,7 @@ export function HostCopilotPanel({
     return () => mq.removeEventListener('change', onChange);
   }, []);
 
-  const latestCoach = coachEntries[coachEntries.length - 1] ?? null;
+  const latestCoach = latestSuggestion;
   const statusMeta = STATUS_META[listeningStatus];
 
   const handleSubmit = (e: React.FormEvent) => {
@@ -293,99 +308,151 @@ export function HostCopilotPanel({
         </div>
       </div>
 
-      {/* Scrollable Coaching Body */}
+      {/* Scrollable Coaching / Chat Body */}
       <div className="scrollbar-subtle flex-1 space-y-3 overflow-y-auto px-3.5 py-3">
-        {/* Live suggested reply card */}
-        <div className="rounded-2xl border border-white/[0.08] bg-[#161B24] p-3.5">
-          <div className="flex items-center justify-between gap-2">
-            <span className="text-[11px] font-medium text-slate-400">
-              {latestCoach?.kind === 'answer' ? 'Private answer' : 'Say this next'}
-            </span>
-            {latestCoach?.source === 'fallback' && (
-              <span className="text-[11px] text-slate-500">Built-in</span>
+        {mode === 'ask_ai' ? (
+          <div className="space-y-2.5">
+            {chatMessages.length === 0 ? (
+              <div className="rounded-2xl border border-white/[0.08] bg-[#161B24] p-3.5">
+                <p className="text-sm leading-relaxed text-slate-300">
+                  Chat freely like normal—plan your next move, brainstorm, or ask anything privately. Your conversation carries over to full-screen chat too.
+                </p>
+              </div>
+            ) : (
+              chatMessages.map((msg) => (
+                <div
+                  key={msg.id}
+                  className={`flex ${msg.role === 'user' ? 'justify-end' : 'justify-start'}`}
+                >
+                  <div
+                    className={`max-w-[90%] rounded-2xl px-3 py-2 text-xs leading-relaxed whitespace-pre-wrap ${
+                      msg.role === 'user'
+                        ? 'bg-[#4F7CFF] text-white'
+                        : 'border border-white/[0.08] bg-[#161B24] text-slate-100'
+                    }`}
+                  >
+                    <div>{msg.text}</div>
+                    {msg.role === 'assistant' && msg.source === 'fallback' && msg.fallbackReason && (
+                      <p className="mt-1.5 text-[11px] text-amber-300/80">
+                        {msg.fallbackReason}
+                      </p>
+                    )}
+                  </div>
+                </div>
+              ))
             )}
+            {isLoading && (
+              <div className="flex justify-start">
+                <div className="inline-flex items-center gap-2 rounded-2xl border border-white/[0.08] bg-[#161B24] px-3 py-2 text-xs text-slate-300">
+                  <Loader2 className="h-3.5 w-3.5 animate-spin text-[#4F7CFF]" aria-hidden="true" />
+                  <span>Thinking…</span>
+                </div>
+              </div>
+            )}
+            <div ref={threadEndRef} />
           </div>
+        ) : (
+          <>
+            {/* Live suggested reply card */}
+            <div className="rounded-2xl border border-white/[0.08] bg-[#161B24] p-3.5">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[11px] font-medium text-slate-400">
+                  Say this next
+                </span>
+                {latestCoach?.source === 'fallback' && (
+                  <span className="text-[11px] text-slate-500">Built-in</span>
+                )}
+              </div>
 
-          {isLoading ? (
-            <div className="mt-2 flex items-center gap-2 text-sm text-slate-300">
-              <Loader2 className="h-4 w-4 animate-spin text-[#4F7CFF]" aria-hidden="true" />
-              <span>Drafting reply…</span>
+              {isLoading ? (
+                <div className="mt-2 flex items-center gap-2 text-sm text-slate-300">
+                  <Loader2 className="h-4 w-4 animate-spin text-[#4F7CFF]" aria-hidden="true" />
+                  <span>Drafting reply…</span>
+                </div>
+              ) : latestCoach ? (
+                <>
+                  <p className="mt-1.5 text-[15px] font-medium leading-snug text-white">
+                    {latestCoach.reply}
+                  </p>
+                  {latestCoach.source === 'fallback' && latestCoach.fallbackReason && (
+                    <p className="mt-2 text-[11px] text-amber-300/80">
+                      {latestCoach.fallbackReason}
+                    </p>
+                  )}
+                </>
+              ) : (
+                <p className="mt-1.5 text-sm leading-relaxed text-slate-400">
+                  {isSpeechSupported
+                    ? 'Listening for the client. Hold Now when you speak so your words are logged quietly without triggering a reply.'
+                    : 'Live voice capture isn’t supported in this browser. Type what the client said below or tap a quick action.'}
+                </p>
+              )}
             </div>
-          ) : latestCoach ? (
-            <p className="mt-1.5 text-[15px] font-medium leading-snug text-white">
-              {latestCoach.reply}
-            </p>
-          ) : (
-            <p className="mt-1.5 text-sm leading-relaxed text-slate-400">
-              {isSpeechSupported
-                ? 'Listening for the client. Hold Now when you speak so your words are logged quietly without triggering a reply.'
-                : 'Live voice capture isn’t supported in this browser. Type what the client said below or tap a quick action.'}
-            </p>
-          )}
-        </div>
 
-        {/* Live interim caption when hearing speech */}
-        {interimText && (
-          <p className="truncate px-1 text-xs text-slate-400">
-            <span className="font-medium text-slate-300">
-              {interimSpeaker === 'host' ? 'You:' : 'Client:'}
-            </span>{' '}
-            {interimText}
-          </p>
+            {/* Live interim caption when hearing speech */}
+            {interimText && (
+              <p className="truncate px-1 text-xs text-slate-400">
+                <span className="font-medium text-slate-300">
+                  {interimSpeaker === 'host' ? 'You:' : 'Client:'}
+                </span>{' '}
+                {interimText}
+              </p>
+            )}
+
+            {/* Hold Now tactile button */}
+            <button
+              type="button"
+              onPointerDown={onStartHold}
+              onPointerUp={onEndHold}
+              onPointerLeave={onEndHold}
+              onPointerCancel={onEndHold}
+              className={`flex min-h-[48px] w-full touch-none select-none items-center justify-center gap-2 rounded-xl border text-sm font-semibold transition-colors ${
+                isHolding
+                  ? 'border-amber-400 bg-amber-500/25 text-amber-100'
+                  : inGraceWindow
+                    ? 'border-amber-500/40 bg-amber-500/15 text-amber-200'
+                    : 'border-white/10 bg-[#1B202A] text-slate-100 hover:bg-[#242B38]'
+              }`}
+            >
+              <Mic className="h-4 w-4" aria-hidden="true" />
+              <span>
+                {isHolding
+                  ? 'Holding — you are speaking'
+                  : inGraceWindow
+                    ? 'Finishing your turn…'
+                    : 'Hold Now'}
+              </span>
+            </button>
+            <p className="-mt-1.5 px-1 text-center text-[11px] text-slate-500">
+              Hold while you speak (or hold Space). Release when the client talks.
+            </p>
+
+            {/* One-tap Quick Actions */}
+            <div className="grid grid-cols-4 gap-1.5">
+              {(
+                [
+                  {id: 'answer', label: 'Answer'},
+                  {id: 'close', label: 'Close it'},
+                  {id: 'objection', label: 'Objection'},
+                  {id: 'shorter', label: 'Shorter'},
+                ] as Array<{id: QuickActionType; label: string}>
+              ).map((btn) => (
+                <button
+                  key={btn.id}
+                  type="button"
+                  disabled={isLoading}
+                  onClick={() => onQuickAction(btn.id)}
+                  className="min-h-[40px] rounded-xl border border-white/[0.08] bg-[#14181F] px-1.5 text-xs font-medium text-slate-200 transition-colors hover:border-white/20 hover:bg-[#1B202A] hover:text-white disabled:opacity-40 whitespace-nowrap"
+                >
+                  {btn.label}
+                </button>
+              ))}
+            </div>
+          </>
         )}
 
-        {/* Hold Now tactile button */}
-        <button
-          type="button"
-          onPointerDown={onStartHold}
-          onPointerUp={onEndHold}
-          onPointerLeave={onEndHold}
-          onPointerCancel={onEndHold}
-          className={`flex min-h-[48px] w-full touch-none select-none items-center justify-center gap-2 rounded-xl border text-sm font-semibold transition-colors ${
-            isHolding
-              ? 'border-amber-400 bg-amber-500/25 text-amber-100'
-              : inGraceWindow
-                ? 'border-amber-500/40 bg-amber-500/15 text-amber-200'
-                : 'border-white/10 bg-[#1B202A] text-slate-100 hover:bg-[#242B38]'
-          }`}
-        >
-          <Mic className="h-4 w-4" aria-hidden="true" />
-          <span>
-            {isHolding
-              ? 'Holding — you are speaking'
-              : inGraceWindow
-                ? 'Finishing your turn…'
-                : 'Hold Now'}
-          </span>
-        </button>
-        <p className="-mt-1.5 px-1 text-center text-[11px] text-slate-500">
-          Hold while you speak (or hold Space). Release when the client talks.
-        </p>
-
-        {/* One-tap Quick Actions */}
-        <div className="grid grid-cols-4 gap-1.5">
-          {(
-            [
-              {id: 'answer', label: 'Answer'},
-              {id: 'close', label: 'Close it'},
-              {id: 'objection', label: 'Objection'},
-              {id: 'shorter', label: 'Shorter'},
-            ] as Array<{id: QuickActionType; label: string}>
-          ).map((btn) => (
-            <button
-              key={btn.id}
-              type="button"
-              disabled={isLoading}
-              onClick={() => onQuickAction(btn.id)}
-              className="min-h-[40px] rounded-xl border border-white/[0.08] bg-[#14181F] px-1.5 text-xs font-medium text-slate-200 transition-colors hover:border-white/20 hover:bg-[#1B202A] hover:text-white disabled:opacity-40 whitespace-nowrap"
-            >
-              {btn.label}
-            </button>
-          ))}
-        </div>
-
-        {/* Expanded view: recent transcript & previous replies */}
-        {size === 'expanded' && (transcript.length > 0 || coachEntries.length > 1) && (
+        {/* Expanded view: recent transcript & previous replies (only in Client said mode) */}
+        {mode === 'they_said' && size === 'expanded' && (transcript.length > 0 || coachEntries.length > 1) && (
           <div className="space-y-2 border-t border-white/[0.07] pt-3">
             <p className="text-xs font-medium text-slate-400">Recent call notes</p>
             <div className="space-y-1.5">

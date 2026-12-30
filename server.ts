@@ -12,12 +12,36 @@ const __dirname = path.dirname(__filename);
 const PORT = Number(process.env.PORT) || 3000;
 const IS_PROD = process.env.NODE_ENV === 'production';
 
-const ai = process.env.GEMINI_API_KEY
+const apiKey = process.env.GEMINI_API_KEY?.trim();
+const ai = apiKey
   ? new GoogleGenAI({
-      apiKey: process.env.GEMINI_API_KEY,
+      apiKey,
       httpOptions: {headers: {'User-Agent': 'aistudio-build'}},
     })
   : null;
+
+function stripOuterQuotes(s: string): string {
+  const t = s.trim();
+  if ((t.startsWith('"') && t.endsWith('"')) || (t.startsWith('“') && t.endsWith('”'))) {
+    return t.slice(1, -1).trim();
+  }
+  return t;
+}
+
+function classifyApiError(err: unknown): {code: string; detail: string} {
+  const msg = err instanceof Error ? err.message : String(err);
+  const lower = msg.toLowerCase();
+  if (lower.includes('api_key_invalid') || lower.includes('api key not valid') || lower.includes('401')) {
+    return {code: 'invalid_key', detail: 'GEMINI_API_KEY was rejected. Check your key and restart.'};
+  }
+  if (lower.includes('permission_denied') || lower.includes('403')) {
+    return {code: 'permission_denied', detail: 'API key does not have permission for this model.'};
+  }
+  if (lower.includes('resource_exhausted') || lower.includes('429') || lower.includes('quota')) {
+    return {code: 'rate_limited', detail: 'API quota reached. Try again shortly.'};
+  }
+  return {code: 'upstream_error', detail: 'Live AI request failed. Using a built-in suggestion.'};
+}
 
 type TonePreset = 'direct_closer' | 'friendly' | 'short_punchy' | 'free_chat';
 type QuickActionType = 'answer' | 'close' | 'objection' | 'shorter';
@@ -88,8 +112,8 @@ function buildCoachSystemPrompt(settings: Required<CopilotSettingsPayload>, mode
     }
   } else {
     parts.push(
-      'The host is asking you a quick private question mid-call.',
-      'Answer concisely in 1–3 short sentences so they can scan it instantly without losing focus on the call.',
+      'The host is asking you a private question mid-call or chatting with you directly.',
+      'Respond naturally and helpfully—short when it is a quick question, more detailed if they ask you to plan, explain, or brainstorm.',
     );
   }
 
@@ -98,14 +122,20 @@ function buildCoachSystemPrompt(settings: Required<CopilotSettingsPayload>, mode
 
 function buildChatSystemPrompt(settings: Required<CopilotSettingsPayload>): string {
   const parts = [
-    'You are a sharp, practical AI copilot helping a host prepare for, practice, and review calls.',
-    'Help with call prep, realistic roleplay, rewriting phrasing, strategy, objection handling, and general questions.',
-    'Be clear, natural, and concise—avoid fluff, corporate jargon, or overly long walls of text.',
-    buildToneGuidance(settings.tone),
+    'You are a natural, smart, conversational AI assistant—just like chatting freely with a thoughtful partner.',
+    'You can talk about anything: casual conversation, brainstorming, planning, writing, explaining ideas, strategy, call prep, roleplay, or quick questions.',
+    'Match the user’s vibe and depth naturally. Do NOT force rigid numbered scripts, sales jargon, or short robotic replies unless the user asks for them.',
+    'When planning or brainstorming, engage back and forth naturally—remember everything earlier in the conversation and build on it.',
   ];
-  if (settings.goal) parts.push(`Host goal: ${settings.goal}`);
-  if (settings.offerDetails) parts.push(`Offer / context: ${settings.offerDetails}`);
-  if (settings.commonObjections) parts.push(`Common objections: ${settings.commonObjections}`);
+  const hasSavedContext = Boolean(settings.goal || settings.offerDetails || settings.commonObjections);
+  if (hasSavedContext) {
+    parts.push(
+      'Background notes the user saved (only bring these up when relevant to calls, sales, pitching, or planning—ignore them when chatting about unrelated topics):',
+    );
+    if (settings.goal) parts.push(`- Call goal: ${settings.goal}`);
+    if (settings.offerDetails) parts.push(`- Offer / context: ${settings.offerDetails}`);
+    if (settings.commonObjections) parts.push(`- Expected objections: ${settings.commonObjections}`);
+  }
   return parts.join('\n');
 }
 
@@ -142,23 +172,31 @@ function localFallbackCoach(text: string, mode: 'they_said' | 'ask_ai', settings
   return settings.tone === 'short_punchy' ? shorten(line) : line;
 }
 
-function localFallbackChat(prompt: string, settings: Required<CopilotSettingsPayload>): string {
+function localFallbackChat(prompt: string, turnCount = 1): string {
   const lower = prompt.toLowerCase();
+  if (/^(hi|hey|hello|yo|sup|what's up|how are you)/.test(lower.trim())) {
+    return "Hey! Good to talk with you. Note that the live AI key isn't connected right now, so once it is active I'll chat freely about anything with you.";
+  }
   if (lower.includes('roleplay') || lower.includes('practice')) {
-    return "Let's practice. I'll be the other person:\n\n\"Sounds good overall, I just don't think now is the right time to spend on this.\"\n\nReply in 1–2 calm sentences.";
+    return "I'd love to roleplay with you. Once the live AI connection is active, we can go back and forth naturally—tell me who I should play and how tough to be.";
   }
-  if (lower.includes('opener') || lower.includes('start')) {
-    const goal = settings.goal || 'seeing if this is a good fit';
-    return `Two easy openers:\n\n1. "Thanks for hopping on—what would make this call worth your time today?"\n2. "I’ll keep this focused on ${goal}. Where are things standing on your side right now?"`;
+  if (turnCount > 2) {
+    return "I'm currently in offline fallback mode because the live AI request didn't complete. Check the note below this message for the reason.";
   }
-  if (lower.includes('objection') || lower.includes('price')) {
-    return 'Try this:\n\n"Fair enough. Setting price aside for a second, does this feel like the right solution to what you’re dealing with?"';
-  }
-  return 'Here is a simple reply structure while the live AI service is offline:\n\n1. Validate what they said in half a sentence.\n2. Answer clearly with zero filler.\n3. Pause calmly before suggesting the next step.';
+  return "I'm currently in offline fallback mode because the live AI key wasn't reached on the server. Once connected, we can chat, plan, and brainstorm naturally about anything.";
 }
 
 const app = express();
 app.use(express.json({limit: '256kb'}));
+
+app.get('/api/health', (_req, res) => {
+  res.json({
+    ok: true,
+    hasKey: Boolean(process.env.GEMINI_API_KEY?.trim()),
+    environment: process.env.VERCEL_ENV || process.env.NODE_ENV || 'development',
+    model: 'gemini-3.5-flash-lite',
+  });
+});
 
 app.post('/api/ai/coach', async (req, res) => {
   const mode: 'they_said' | 'ask_ai' = req.body?.mode === 'ask_ai' ? 'ask_ai' : 'they_said';
@@ -201,6 +239,7 @@ app.post('/api/ai/coach', async (req, res) => {
     res.json({
       reply: localFallbackCoach(text, mode, settings, action, previousReply),
       source: 'fallback',
+      reason: 'GEMINI_API_KEY not found on server.',
     });
     return;
   }
@@ -225,28 +264,31 @@ app.post('/api/ai/coach', async (req, res) => {
     }
 
     const interaction = await ai.interactions.create({
-      model: 'gemini-helium',
+      model: 'gemini-3.5-flash-lite',
       input: userPrompt,
       system_instruction: buildCoachSystemPrompt(settings, mode, action),
-      generation_config: {thinking_level: 'low'},
+      generation_config: {thinking_level: 'minimal'},
       store: false,
     });
 
-    const reply = interaction.output_text?.trim();
+    const reply = interaction.output_text ? stripOuterQuotes(interaction.output_text) : '';
     if (!reply) {
       res.json({
         reply: localFallbackCoach(text, mode, settings, action, previousReply),
         source: 'fallback',
+        reason: 'AI returned an empty response.',
       });
       return;
     }
 
     res.json({reply, source: 'ai'});
   } catch (err) {
-    console.error('Coach API error:', err instanceof Error ? err.message : 'Unknown error');
+    const classified = classifyApiError(err);
+    console.error('Coach API error:', classified.code);
     res.json({
       reply: localFallbackCoach(text, mode, settings, action, previousReply),
       source: 'fallback',
+      reason: classified.detail,
     });
   }
 });
@@ -255,12 +297,12 @@ app.post('/api/ai/chat', async (req, res) => {
   const settings = normalizeSettings(req.body?.settings);
   const rawMessages: unknown[] = Array.isArray(req.body?.messages) ? req.body.messages : [];
   const messages: Array<{role: 'user' | 'assistant'; text: string}> = rawMessages
-    .slice(-20)
+    .slice(-30)
     .map((m: unknown) => {
       if (!m || typeof m !== 'object') return null;
       const msg = m as {role?: unknown; text?: unknown};
       const role: 'user' | 'assistant' = msg.role === 'assistant' ? 'assistant' : 'user';
-      const text = safeString(msg.text, 3000);
+      const text = safeString(msg.text, 4000);
       return text ? {role, text} : null;
     })
     .filter((m: {role: 'user' | 'assistant'; text: string} | null): m is {role: 'user' | 'assistant'; text: string} => Boolean(m));
@@ -273,8 +315,9 @@ app.post('/api/ai/chat', async (req, res) => {
 
   if (!ai) {
     res.json({
-      reply: localFallbackChat(lastUser.text, settings),
+      reply: localFallbackChat(lastUser.text, messages.length),
       source: 'fallback',
+      reason: 'GEMINI_API_KEY not found on server.',
     });
     return;
   }
@@ -287,28 +330,31 @@ app.post('/api/ai/chat', async (req, res) => {
     );
 
     const interaction = await ai.interactions.create({
-      model: 'gemini-helium',
+      model: 'gemini-3.5-flash-lite',
       input,
       system_instruction: buildChatSystemPrompt(settings),
-      generation_config: {thinking_level: 'low'},
+      generation_config: {thinking_level: 'minimal'},
       store: false,
     });
 
     const reply = interaction.output_text?.trim();
     if (!reply) {
       res.json({
-        reply: localFallbackChat(lastUser.text, settings),
+        reply: localFallbackChat(lastUser.text, messages.length),
         source: 'fallback',
+        reason: 'AI returned an empty response.',
       });
       return;
     }
 
     res.json({reply, source: 'ai'});
   } catch (err) {
-    console.error('Chat API error:', err instanceof Error ? err.message : 'Unknown error');
+    const classified = classifyApiError(err);
+    console.error('Chat API error:', classified.code);
     res.json({
-      reply: localFallbackChat(lastUser.text, settings),
+      reply: localFallbackChat(lastUser.text, messages.length),
       source: 'fallback',
+      reason: classified.detail,
     });
   }
 });

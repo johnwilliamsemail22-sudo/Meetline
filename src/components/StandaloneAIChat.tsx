@@ -1,5 +1,16 @@
 import {useEffect, useRef, useState} from 'react';
-import {ArrowLeft, Loader2, Mic, MicOff, Send, SlidersHorizontal, Trash2, Video} from 'lucide-react';
+import {
+  ArrowLeft,
+  Check,
+  Copy,
+  Loader2,
+  Mic,
+  MicOff,
+  Send,
+  SlidersHorizontal,
+  Trash2,
+  Video,
+} from 'lucide-react';
 import {requestChatReply} from '../lib/aiClient';
 import {TONE_PRESET_LABELS, type ChatMessage, type CopilotSettings} from '../types';
 
@@ -14,10 +25,10 @@ interface StandaloneAIChatProps {
 }
 
 const STARTER_PROMPTS = [
-  'Here is what I am offering and my goal for this call…',
-  'Roleplay with me: act skeptical about the price.',
-  'How do I answer "I need to think about it"?',
-  'Give me a calm 2-line opener that keeps control.',
+  "Let's plan out my next call or project together.",
+  'Help me think through a pricing or objection scenario.',
+  'Roleplay a realistic client conversation with me.',
+  'Explain an idea or help me write something clearly.',
 ];
 
 interface SimpleSpeechRecognition {
@@ -29,6 +40,86 @@ interface SimpleSpeechRecognition {
   onend: (() => void) | null;
   start: () => void;
   stop: () => void;
+}
+
+function renderInlineFormatted(text: string, keyPrefix: string) {
+  // Safely parse **bold** and `code` into React elements (zero raw HTML)
+  const tokens = text.split(/(\*\*[^*]+\*\*|`[^`]+`)/g);
+  return tokens.map((tok, i) => {
+    if (tok.startsWith('**') && tok.endsWith('**') && tok.length > 4) {
+      return (
+        <strong key={`${keyPrefix}-b-${i}`} className="font-semibold text-white">
+          {tok.slice(2, -2)}
+        </strong>
+      );
+    }
+    if (tok.startsWith('`') && tok.endsWith('`') && tok.length > 2) {
+      return (
+        <code
+          key={`${keyPrefix}-c-${i}`}
+          className="rounded bg-white/10 px-1.5 py-0.5 font-mono text-[12px] text-slate-100"
+        >
+          {tok.slice(1, -1)}
+        </code>
+      );
+    }
+    return <span key={`${keyPrefix}-t-${i}`}>{tok}</span>;
+  });
+}
+
+function FormattedMessage({text}: {text: string}) {
+  const lines = text.split('\n');
+  return (
+    <div className="space-y-2">
+      {lines.map((line, idx) => {
+        const trimmed = line.trim();
+        if (!trimmed) return <div key={`sp-${idx}`} className="h-1" />;
+
+        if (trimmed.startsWith('### ')) {
+          return (
+            <h3 key={`h3-${idx}`} className="pt-1 text-sm font-semibold text-white">
+              {renderInlineFormatted(trimmed.slice(4), `h3-${idx}`)}
+            </h3>
+          );
+        }
+        if (trimmed.startsWith('## ')) {
+          return (
+            <h3 key={`h2-${idx}`} className="pt-1 text-[15px] font-semibold text-white">
+              {renderInlineFormatted(trimmed.slice(3), `h2-${idx}`)}
+            </h3>
+          );
+        }
+        if (/^[-*]\s+/.test(trimmed)) {
+          return (
+            <div key={`li-${idx}`} className="flex items-start gap-2 pl-1">
+              <span className="mt-2 h-1 w-1 shrink-0 rounded-full bg-slate-400" aria-hidden="true" />
+              <p className="flex-1 leading-relaxed">
+                {renderInlineFormatted(trimmed.replace(/^[-*]\s+/, ''), `li-${idx}`)}
+              </p>
+            </div>
+          );
+        }
+        const numMatch = trimmed.match(/^(\d+\.)\s+(.*)$/);
+        if (numMatch) {
+          return (
+            <div key={`ol-${idx}`} className="flex items-start gap-2 pl-1">
+              <span className="shrink-0 font-mono text-xs text-slate-400 mt-0.5 tabular-nums">
+                {numMatch[1]}
+              </span>
+              <p className="flex-1 leading-relaxed">
+                {renderInlineFormatted(numMatch[2], `ol-${idx}`)}
+              </p>
+            </div>
+          );
+        }
+        return (
+          <p key={`p-${idx}`} className="leading-relaxed">
+            {renderInlineFormatted(line, `p-${idx}`)}
+          </p>
+        );
+      })}
+    </div>
+  );
 }
 
 export function StandaloneAIChat({
@@ -44,12 +135,23 @@ export function StandaloneAIChat({
   const [sending, setSending] = useState(false);
   const [dictating, setDictating] = useState(false);
   const [confirmClear, setConfirmClear] = useState(false);
+  const [copiedId, setCopiedId] = useState<string | null>(null);
   const recognitionRef = useRef<SimpleSpeechRecognition | null>(null);
   const bottomRef = useRef<HTMLDivElement | null>(null);
+  const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const messagesRef = useRef(messages);
+  messagesRef.current = messages;
 
   useEffect(() => {
     bottomRef.current?.scrollIntoView({behavior: 'smooth'});
   }, [messages.length, sending]);
+
+  useEffect(() => {
+    const el = textareaRef.current;
+    if (!el) return;
+    el.style.height = 'auto';
+    el.style.height = `${Math.min(el.scrollHeight, 160)}px`;
+  }, [input]);
 
   useEffect(() => {
     return () => {
@@ -71,7 +173,8 @@ export function StandaloneAIChat({
       text: clean,
       timestamp: Date.now(),
     };
-    const nextWithUser = [...messages, userMsg];
+    const nextWithUser = [...messagesRef.current, userMsg];
+    messagesRef.current = nextWithUser;
     onMessagesChange(nextWithUser);
     setInput('');
     setSending(true);
@@ -88,14 +191,28 @@ export function StandaloneAIChat({
       text: result.reply,
       timestamp: Date.now(),
       source: result.source,
+      fallbackReason: result.reason,
     };
-    onMessagesChange([...nextWithUser, replyMsg]);
+    const finalMessages = [...messagesRef.current, replyMsg];
+    messagesRef.current = finalMessages;
+    onMessagesChange(finalMessages);
     setSending(false);
+    textareaRef.current?.focus();
   };
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     void sendMessage(input);
+  };
+
+  const copyMessage = async (id: string, text: string) => {
+    try {
+      await navigator.clipboard.writeText(text);
+    } catch {
+      // ignore clipboard errors
+    }
+    setCopiedId(id);
+    window.setTimeout(() => setCopiedId((prev) => (prev === id ? null : prev)), 1500);
   };
 
   const toggleDictation = () => {
@@ -156,6 +273,7 @@ export function StandaloneAIChat({
       window.setTimeout(() => setConfirmClear(false), 3000);
       return;
     }
+    messagesRef.current = [];
     onMessagesChange([]);
     setConfirmClear(false);
   };
@@ -174,16 +292,17 @@ export function StandaloneAIChat({
             <ArrowLeft className="h-4 w-4" aria-hidden="true" />
             <span className="hidden sm:inline">{backLabel}</span>
           </button>
-          <span className="text-white/15 hidden sm:inline" aria-hidden="true">
+          <span className="hidden text-white/15 sm:inline" aria-hidden="true">
             |
           </span>
           <div className="min-w-0">
             <h1 className="truncate text-sm font-semibold text-white sm:text-base">
-              {onStartMeeting ? 'Pre-Call Briefing' : 'AI Sales Coach'}
+              AI Chat
             </h1>
             <p className="truncate text-[11px] text-slate-400">
-              {TONE_PRESET_LABELS[settings.tone]}
-              {settings.goal.trim() ? ` · ${settings.goal.trim()}` : ''}
+              {settings.goal.trim()
+                ? `${TONE_PRESET_LABELS[settings.tone]} · ${settings.goal.trim()}`
+                : 'Chat, plan, brainstorm, or prep anything'}
             </p>
           </div>
         </div>
@@ -200,7 +319,7 @@ export function StandaloneAIChat({
               }`}
             >
               <Trash2 className="h-4 w-4" aria-hidden="true" />
-              <span className="hidden sm:inline">{confirmClear ? 'Tap to clear' : 'Clear'}</span>
+              <span className="hidden sm:inline">{confirmClear ? 'Tap to clear' : 'New chat'}</span>
             </button>
           )}
           <button
@@ -226,14 +345,14 @@ export function StandaloneAIChat({
 
       {/* Messages area */}
       <main className="scrollbar-subtle flex-1 overflow-y-auto px-4 py-6 sm:px-6">
-        <div className="mx-auto flex w-full max-w-2xl flex-col gap-4">
+        <div className="mx-auto flex w-full max-w-2xl flex-col gap-5">
           {messages.length === 0 ? (
-            <div className="py-8 sm:py-12">
-              <h2 className="text-2xl font-semibold tracking-tight text-white">
-                Brief your coach before the call
+            <div className="py-10 sm:py-16">
+              <h2 className="text-2xl font-semibold tracking-tight text-white sm:text-3xl">
+                What do you want to talk about?
               </h2>
               <p className="mt-2 max-w-md text-sm leading-relaxed text-slate-400">
-                Explain your goal, what you are offering, how you want the coach to behave, and any objections you expect—everything you share here guides your live suggestions.
+                Chat freely about anything—plan your next call, brainstorm ideas, practice a conversation, or ask whatever is on your mind. It remembers the full chat.
               </p>
 
               <div className="mt-6 grid gap-2.5 sm:grid-cols-2">
@@ -253,20 +372,46 @@ export function StandaloneAIChat({
             messages.map((msg) => (
               <div
                 key={msg.id}
-                className={`flex ${msg.role === 'user' ? 'justify-end' : 'justify-start'}`}
+                className={`group flex flex-col ${msg.role === 'user' ? 'items-end' : 'items-start'}`}
               >
                 <div
-                  className={`max-w-[88%] rounded-2xl px-4 py-3 text-sm leading-relaxed whitespace-pre-wrap sm:max-w-[80%] ${
+                  className={`max-w-[90%] rounded-2xl px-4 py-3 text-sm sm:max-w-[82%] ${
                     msg.role === 'user'
-                      ? 'bg-[#4F7CFF] text-white'
+                      ? 'bg-[#4F7CFF] text-white whitespace-pre-wrap leading-relaxed'
                       : 'border border-white/[0.08] bg-[#14181F] text-slate-100'
                   }`}
                 >
-                  <div>{msg.text}</div>
+                  {msg.role === 'user' ? (
+                    msg.text
+                  ) : (
+                    <FormattedMessage text={msg.text} />
+                  )}
                   {msg.role === 'assistant' && msg.source === 'fallback' && (
-                    <p className="mt-2 text-[11px] text-slate-400">Built-in offline suggestion</p>
+                    <p className="mt-2.5 text-[11px] text-amber-300/85">
+                      Offline reply{msg.fallbackReason ? ` — ${msg.fallbackReason}` : ''}
+                    </p>
                   )}
                 </div>
+                {msg.role === 'assistant' && (
+                  <button
+                    type="button"
+                    onClick={() => void copyMessage(msg.id, msg.text)}
+                    aria-label="Copy reply"
+                    className="mt-1 inline-flex min-h-[28px] items-center gap-1 rounded-md px-2 text-[11px] text-slate-500 opacity-80 transition-colors hover:bg-white/5 hover:text-slate-200 sm:opacity-0 sm:group-hover:opacity-100 sm:focus:opacity-100"
+                  >
+                    {copiedId === msg.id ? (
+                      <>
+                        <Check className="h-3 w-3 text-emerald-400" aria-hidden="true" />
+                        <span>Copied</span>
+                      </>
+                    ) : (
+                      <>
+                        <Copy className="h-3 w-3" aria-hidden="true" />
+                        <span>Copy</span>
+                      </>
+                    )}
+                  </button>
+                )}
               </div>
             ))
           )}
@@ -301,6 +446,7 @@ export function StandaloneAIChat({
             </button>
           )}
           <textarea
+            ref={textareaRef}
             rows={1}
             value={input}
             onChange={(e) => setInput(e.target.value)}
@@ -310,8 +456,8 @@ export function StandaloneAIChat({
                 void sendMessage(input);
               }
             }}
-            placeholder={dictating ? 'Listening…' : 'Ask anything for your call…'}
-            className="max-h-32 min-h-[48px] flex-1 resize-none rounded-xl border border-white/10 bg-[#0B0D11] px-4 py-3 text-sm text-white placeholder:text-slate-500 focus:border-[#4F7CFF] focus:outline-none"
+            placeholder={dictating ? 'Listening…' : 'Message AI…'}
+            className="max-h-40 min-h-[48px] flex-1 resize-none rounded-xl border border-white/10 bg-[#0B0D11] px-4 py-3 text-sm text-white placeholder:text-slate-500 focus:border-[#4F7CFF] focus:outline-none"
           />
           <button
             type="submit"

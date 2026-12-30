@@ -122,9 +122,9 @@ export function HostLobby({
           {/* Standalone AI Chat & saved copilot setup */}
           <aside className="flex flex-col justify-between rounded-3xl border border-white/[0.08] bg-[#14181F] p-6 sm:p-8 lg:col-span-5">
             <div>
-              <h2 className="text-xl font-semibold text-white">Pre-Call AI Briefing</h2>
+              <h2 className="text-xl font-semibold text-white">AI Chat & Call Briefing</h2>
               <p className="mt-2 text-sm leading-relaxed text-slate-400">
-                Tell your private coach your goal, offer, tone, and expected objections before dialing so it guides you live.
+                Chat freely about anything—plan your pitch, brainstorm, roleplay objections, or brief your coach before you jump on a call.
               </p>
 
               <button
@@ -133,7 +133,7 @@ export function HostLobby({
                 className="mt-6 inline-flex min-h-[48px] w-full items-center justify-center gap-2 rounded-xl border border-white/10 bg-[#1B202A] px-5 text-sm font-semibold text-white transition-colors hover:bg-[#252C3A]"
               >
                 <MessageSquare className="h-4 w-4 text-[#4F7CFF]" aria-hidden="true" />
-                <span>{briefingCount > 0 ? 'Continue briefing' : 'Start AI briefing'}</span>
+                <span>{briefingCount > 0 ? 'Continue AI chat' : 'Open AI chat'}</span>
               </button>
             </div>
 
