@@ -39,6 +39,11 @@ function getSpeechRecognitionCtor(): SpeechRecognitionCtor | null {
 
 const HOST_GRACE_WINDOW_MS = 1200;
 
+function isLikelyMobileDevice(): boolean {
+  if (typeof navigator === 'undefined') return false;
+  return /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent);
+}
+
 interface UseSpeakerListeningOptions {
   enabled: boolean;
   isMicMuted: boolean;
@@ -53,7 +58,10 @@ export function useSpeakerListening({
   onHostSpoke,
 }: UseSpeakerListeningOptions) {
   const [isSupported] = useState(() => Boolean(getSpeechRecognitionCtor()));
-  const [isPaused, setIsPaused] = useState(false);
+  // On mobile browsers, SpeechRecognition competes with WebRTC for the hardware mic
+  // and can silently mute outbound call audio. Default paused on mobile so the caller
+  // is always heard clearly; hosts can tap the status pill to opt in manually.
+  const [isPaused, setIsPaused] = useState(() => isLikelyMobileDevice());
   const [isHolding, setIsHolding] = useState(false);
   const [inGraceWindow, setInGraceWindow] = useState(false);
   const [interimText, setInterimText] = useState('');
@@ -119,7 +127,7 @@ export function useSpeakerListening({
       const rec = recognitionRef.current;
       if (next) {
         try {
-          rec?.stop();
+          rec?.abort();
         } catch {
           // ignore
         }
@@ -241,7 +249,7 @@ export function useSpeakerListening({
     if (!rec) return;
     if (isMicMuted) {
       try {
-        rec.stop();
+        rec.abort();
       } catch {
         // ignore
       }

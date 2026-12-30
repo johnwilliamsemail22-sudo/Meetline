@@ -11,6 +11,7 @@ import {
   User,
   Video,
   VideoOff,
+  Volume2,
   X,
 } from 'lucide-react';
 import type {CallConnectionState, RemoteMediaState} from '../hooks/useWebRTCCall';
@@ -67,16 +68,68 @@ export function VideoCallStage({
   const remoteVideoRef = useRef<HTMLVideoElement | null>(null);
   const localVideoRef = useRef<HTMLVideoElement | null>(null);
   const [copied, setCopied] = useState(false);
+  const [audioBlocked, setAudioBlocked] = useState(false);
 
   const formattedCode = formatMeetingCode(roomCode);
   const inviteUrl = buildInviteUrl(roomCode);
 
   useEffect(() => {
     const el = remoteVideoRef.current;
-    if (el) {
+    if (!el) return;
+    if (el.srcObject !== remoteStream) {
       el.srcObject = remoteStream;
     }
-  }, [remoteStream]);
+    el.muted = false;
+    el.volume = 1;
+
+    if (!remoteStream) {
+      setAudioBlocked(false);
+      return;
+    }
+
+    const tryPlay = () => {
+      const promise = el.play();
+      if (promise && typeof promise.then === 'function') {
+        promise
+          .then(() => setAudioBlocked(false))
+          .catch(() => {
+            // Browser blocked unmuted autoplay until user interacts with the page
+            setAudioBlocked(true);
+          });
+      }
+    };
+
+    tryPlay();
+
+    const onAddTrack = () => tryPlay();
+    remoteStream.addEventListener('addtrack', onAddTrack);
+
+    const onUserGesture = () => {
+      if (el.paused) {
+        tryPlay();
+      } else {
+        setAudioBlocked(false);
+      }
+    };
+    window.addEventListener('pointerdown', onUserGesture, {passive: true});
+    window.addEventListener('keydown', onUserGesture);
+
+    return () => {
+      remoteStream.removeEventListener('addtrack', onAddTrack);
+      window.removeEventListener('pointerdown', onUserGesture);
+      window.removeEventListener('keydown', onUserGesture);
+    };
+  }, [remoteStream, connectionState]);
+
+  const unlockRemoteAudio = () => {
+    const el = remoteVideoRef.current;
+    if (!el) return;
+    el.muted = false;
+    el.volume = 1;
+    el.play()
+      .then(() => setAudioBlocked(false))
+      .catch(() => setAudioBlocked(true));
+  };
 
   useEffect(() => {
     const el = localVideoRef.current;
@@ -277,9 +330,25 @@ export function VideoCallStage({
           </div>
         </header>
 
+        {/* Remote audio autoplay unlock prompt (shown only if browser blocked sound) */}
+        {audioBlocked && connectionState === 'connected' && (
+          <button
+            type="button"
+            onClick={unlockRemoteAudio}
+            className="absolute left-1/2 top-20 z-30 inline-flex min-h-[44px] -translate-x-1/2 items-center gap-2 rounded-xl bg-[#4F7CFF] px-4 py-2.5 text-sm font-semibold text-white shadow-2xl transition-colors hover:bg-[#3F6DF5] active:scale-[0.98] whitespace-nowrap"
+          >
+            <Volume2 className="h-4 w-4" aria-hidden="true" />
+            <span>Tap to turn on sound</span>
+          </button>
+        )}
+
         {/* Media hardware notice */}
         {mediaNotice && (
-          <div className="absolute left-1/2 top-20 z-20 flex w-[calc(100%-2rem)] max-w-sm -translate-x-1/2 items-center justify-between gap-2 rounded-xl border border-white/10 bg-[#14181F]/95 px-3.5 py-2.5 text-xs text-slate-200 shadow-lg backdrop-blur-md">
+          <div
+            className={`absolute left-1/2 z-20 flex w-[calc(100%-2rem)] max-w-sm -translate-x-1/2 items-center justify-between gap-2 rounded-xl border border-white/10 bg-[#14181F]/95 px-3.5 py-2.5 text-xs text-slate-200 shadow-lg backdrop-blur-md ${
+              audioBlocked && connectionState === 'connected' ? 'top-36' : 'top-20'
+            }`}
+          >
             <span>{mediaNotice}</span>
             <button
               type="button"

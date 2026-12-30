@@ -13,6 +13,8 @@ const RTC_CONFIG: RTCConfiguration = {
   iceServers: [
     {urls: 'stun:stun.l.google.com:19302'},
     {urls: 'stun:stun1.l.google.com:19302'},
+    {urls: 'stun:stun2.l.google.com:19302'},
+    {urls: 'stun:stun.cloudflare.com:3478'},
   ],
 };
 
@@ -202,11 +204,22 @@ export function useWebRTCCall(roomCode: string | null) {
       try {
         return await navigator.mediaDevices.getUserMedia({
           video: {facingMode: 'user', width: {ideal: 1280}, height: {ideal: 720}},
-          audio: {echoCancellation: true, noiseSuppression: true},
+          audio: {
+            echoCancellation: true,
+            noiseSuppression: true,
+            autoGainControl: true,
+          },
         });
       } catch {
         try {
-          const audioOnly = await navigator.mediaDevices.getUserMedia({audio: true, video: false});
+          const audioOnly = await navigator.mediaDevices.getUserMedia({
+            audio: {
+              echoCancellation: true,
+              noiseSuppression: true,
+              autoGainControl: true,
+            },
+            video: false,
+          });
           if (mountedRef.current) {
             setHasCamera(false);
             setIsVideoEnabled(false);
@@ -261,6 +274,17 @@ export function useWebRTCCall(roomCode: string | null) {
       conn.on('stream', (incomingStream) => {
         if (mountedRef.current) {
           pcRef.current = conn.peerConnection ?? pcRef.current;
+          // Ensure live local audio track is attached to the peer connection
+          const localAudio = localStreamRef.current?.getAudioTracks()[0];
+          if (localAudio && conn.peerConnection) {
+            localAudio.enabled = audioEnabledRef.current;
+            const audioSender = conn.peerConnection
+              .getSenders()
+              .find((s) => s.track?.kind === 'audio');
+            if (audioSender && audioSender.track !== localAudio) {
+              void audioSender.replaceTrack(localAudio).catch(() => {});
+            }
+          }
           setRemoteStream(incomingStream);
           setConnectionState('connected');
           broadcastMediaState();
@@ -541,6 +565,53 @@ export function useWebRTCCall(roomCode: string | null) {
         return;
       }
       if (activeStream) {
+        activeStream.getAudioTracks().forEach((track) => {
+          track.enabled = audioEnabledRef.current;
+          track.onended = () => {
+            if (closedByCleanup || !mountedRef.current) return;
+            // Attempt automatic mic recovery if the OS or another tab ended the track
+            void navigator.mediaDevices
+              ?.getUserMedia({
+                audio: {
+                  echoCancellation: true,
+                  noiseSuppression: true,
+                  autoGainControl: true,
+                },
+                video: false,
+              })
+              .then((fresh) => {
+                const newAudio = fresh.getAudioTracks()[0];
+                if (!newAudio || closedByCleanup || !mountedRef.current) {
+                  fresh.getTracks().forEach((t) => t.stop());
+                  return;
+                }
+                newAudio.enabled = audioEnabledRef.current;
+                const current = localStreamRef.current;
+                if (current) {
+                  current.getAudioTracks().forEach((t) => {
+                    t.onended = null;
+                    current.removeTrack(t);
+                    t.stop();
+                  });
+                  current.addTrack(newAudio);
+                  setLocalStream(new MediaStream(current.getTracks()));
+                }
+                const pc = mediaConnRef.current?.peerConnection ?? pcRef.current;
+                const sender = pc?.getSenders().find((s) => s.track?.kind === 'audio');
+                if (sender) {
+                  void sender.replaceTrack(newAudio).catch(() => {});
+                }
+              })
+              .catch(() => {
+                if (mountedRef.current) {
+                  setHasMic(false);
+                  setIsAudioEnabled(false);
+                  audioEnabledRef.current = false;
+                  setMediaNotice('Microphone disconnected. Check your mic permissions or headset.');
+                }
+              });
+          };
+        });
         localStreamRef.current = activeStream;
         cameraTrackRef.current = activeStream.getVideoTracks()[0] ?? null;
         setLocalStream(activeStream);

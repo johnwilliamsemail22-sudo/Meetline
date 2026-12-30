@@ -114,7 +114,7 @@ export function HostCallView({
   }, []);
 
   const listening = useSpeakerListening({
-    enabled: true,
+    enabled: Boolean(call.localStream && call.hasMic),
     isMicMuted: !call.isAudioEnabled,
     onOtherSpoke: handleOtherSpoke,
     onHostSpoke: handleHostSpoke,
