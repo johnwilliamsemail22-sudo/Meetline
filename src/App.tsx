@@ -54,12 +54,6 @@ function parseCurrentRoute(): RouteState {
     if (code) return {view: 'guest_call', roomCode: code};
   }
 
-  const shortGuestMatch = path.match(/^\/([a-z0-9]{3}-[a-z0-9]{3})\/?$/i);
-  if (shortGuestMatch) {
-    const code = normalizeMeetingCode(shortGuestMatch[1]);
-    if (code) return {view: 'guest_call', roomCode: code};
-  }
-
   const hostMatch = path.match(/^\/call\/([^/]+)\/?$/i);
   if (hostMatch) {
     const code = normalizeMeetingCode(hostMatch[1]);
