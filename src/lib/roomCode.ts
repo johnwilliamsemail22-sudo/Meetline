@@ -23,14 +23,19 @@ export function normalizeMeetingCode(input: string): string | null {
   // Extract from invite URL like https://host/j/abc-def or ?room=abcdef
   let candidate = trimmed;
   try {
-    if (/^https?:\/\//i.test(trimmed) || trimmed.includes('/j/') || trimmed.includes('room=')) {
+    if (/^https?:\/\//i.test(trimmed) || trimmed.includes('/j/') || trimmed.includes('/call/') || trimmed.includes('room=')) {
       const url = new URL(trimmed.startsWith('http') ? trimmed : `https://example.com/${trimmed.replace(/^\/+/, '')}`);
       const roomParam = url.searchParams.get('room');
       if (roomParam) {
         candidate = roomParam;
       } else {
         const match = url.pathname.match(/\/(?:j|call)\/([^/?#]+)/i);
-        if (match) candidate = match[1];
+        if (match) {
+          candidate = match[1];
+        } else {
+          const rootMatch = url.pathname.match(/^\/([a-z0-9]{3}-[a-z0-9]{3})\/?$/i);
+          if (rootMatch) candidate = rootMatch[1];
+        }
       }
     }
   } catch {
@@ -52,7 +57,7 @@ export function formatMeetingCode(code: string): string {
 
 export function buildInviteUrl(code: string): string {
   const formatted = formatMeetingCode(code);
-  return `${window.location.origin}/j/${formatted}`;
+  return `${window.location.origin}/${formatted}`;
 }
 
 export function formatCallDuration(seconds: number): string {
