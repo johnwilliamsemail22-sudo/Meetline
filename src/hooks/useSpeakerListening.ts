@@ -84,30 +84,34 @@ export function useSpeakerListening({
   onOtherSpokeRef.current = onOtherSpoke;
   onHostSpokeRef.current = onHostSpoke;
 
-  const startHold = useCallback(() => {
-    if (graceTimerRef.current) {
-      window.clearTimeout(graceTimerRef.current);
-      graceTimerRef.current = null;
+  const setHostSpeaking = useCallback((nextSpeaking: boolean) => {
+    if (nextSpeaking) {
+      if (graceTimerRef.current) {
+        window.clearTimeout(graceTimerRef.current);
+        graceTimerRef.current = null;
+      }
+      isHoldingRef.current = true;
+      inGraceRef.current = false;
+      setIsHolding(true);
+      setInGraceWindow(false);
+    } else {
+      if (!isHoldingRef.current) return;
+      isHoldingRef.current = false;
+      setIsHolding(false);
+      inGraceRef.current = true;
+      setInGraceWindow(true);
+      if (graceTimerRef.current) window.clearTimeout(graceTimerRef.current);
+      graceTimerRef.current = window.setTimeout(() => {
+        inGraceRef.current = false;
+        setInGraceWindow(false);
+        graceTimerRef.current = null;
+      }, HOST_GRACE_WINDOW_MS);
     }
-    isHoldingRef.current = true;
-    inGraceRef.current = false;
-    setIsHolding(true);
-    setInGraceWindow(false);
   }, []);
 
-  const endHold = useCallback(() => {
-    if (!isHoldingRef.current) return;
-    isHoldingRef.current = false;
-    setIsHolding(false);
-    inGraceRef.current = true;
-    setInGraceWindow(true);
-    if (graceTimerRef.current) window.clearTimeout(graceTimerRef.current);
-    graceTimerRef.current = window.setTimeout(() => {
-      inGraceRef.current = false;
-      setInGraceWindow(false);
-      graceTimerRef.current = null;
-    }, HOST_GRACE_WINDOW_MS);
-  }, []);
+  const toggleHostSpeaking = useCallback(() => {
+    setHostSpeaking(!isHoldingRef.current);
+  }, [setHostSpeaking]);
 
   const safeStart = useCallback(() => {
     const rec = recognitionRef.current;
@@ -145,7 +149,7 @@ export function useSpeakerListening({
     window.setTimeout(safeStart, 80);
   }, [safeStart]);
 
-  // Spacebar push-to-hold when not focused in a text input
+  // Spacebar toggles "I'm speaking" hands-free when not focused in a text input
   useEffect(() => {
     if (!enabled) return;
     const isEditable = (target: EventTarget | null) => {
@@ -156,22 +160,14 @@ export function useSpeakerListening({
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.code === 'Space' && !e.repeat && !isEditable(e.target)) {
         e.preventDefault();
-        startHold();
-      }
-    };
-    const onKeyUp = (e: KeyboardEvent) => {
-      if (e.code === 'Space' && !isEditable(e.target)) {
-        e.preventDefault();
-        endHold();
+        toggleHostSpeaking();
       }
     };
     window.addEventListener('keydown', onKeyDown);
-    window.addEventListener('keyup', onKeyUp);
     return () => {
       window.removeEventListener('keydown', onKeyDown);
-      window.removeEventListener('keyup', onKeyUp);
     };
-  }, [enabled, startHold, endHold]);
+  }, [enabled, toggleHostSpeaking]);
 
   // SpeechRecognition lifecycle with automatic restart
   useEffect(() => {
@@ -271,12 +267,12 @@ export function useSpeakerListening({
   return {
     isSupported,
     status,
-    isHolding,
+    isHostSpeaking: isHolding,
     inGraceWindow,
     interimText,
     interimSpeaker,
-    startHold,
-    endHold,
+    toggleHostSpeaking,
+    setHostSpeaking,
     togglePause,
     resume,
   };

@@ -203,56 +203,53 @@ export function HostCallView({
   };
 
   return (
-    <div className="relative flex h-dvh w-full flex-col overflow-hidden bg-[#07090D] lg:flex-row">
-      {/* Main video stage */}
-      <div className="relative min-h-0 flex-1 overflow-hidden">
-        <VideoCallStage
-          roomCode={roomCode}
-          localStream={call.localStream}
-          remoteStream={call.remoteStream}
-          connectionState={call.connectionState}
-          isAudioEnabled={call.isAudioEnabled}
-          isVideoEnabled={call.isVideoEnabled}
-          isScreenSharing={call.isScreenSharing}
-          facingMode={call.facingMode}
-          hasCamera={call.hasCamera}
-          hasMic={call.hasMic}
-          mediaNotice={call.mediaNotice}
-          remoteMediaState={call.remoteMediaState}
-          callSeconds={call.callSeconds}
-          onToggleAudio={call.toggleAudio}
-          onToggleVideo={call.toggleVideo}
-          onFlipCamera={call.flipCamera}
-          onToggleScreenShare={call.toggleScreenShare}
-          onEndCall={onLeaveCall}
-          onDismissNotice={call.dismissNotice}
-          extraBottomControl={
-            <button
-              type="button"
-              onClick={() => setShowFullChat(true)}
-              aria-label="Open full-screen AI chat"
-              title="Open full-screen AI chat"
-              className="flex min-h-[48px] min-w-[48px] items-center justify-center rounded-xl bg-[#1D222D] text-[#8FB0FF] transition-colors hover:bg-[#272E3C] hover:text-white sm:min-w-[52px]"
-            >
-              <MessageSquare className="h-5 w-5" />
-            </button>
-          }
-        />
-      </div>
+    <div className="relative h-dvh w-full overflow-hidden bg-[#07090D]">
+      {/* Full-bleed video stage */}
+      <VideoCallStage
+        roomCode={roomCode}
+        localStream={call.localStream}
+        remoteStream={call.remoteStream}
+        connectionState={call.connectionState}
+        isAudioEnabled={call.isAudioEnabled}
+        isVideoEnabled={call.isVideoEnabled}
+        isScreenSharing={call.isScreenSharing}
+        facingMode={call.facingMode}
+        hasCamera={call.hasCamera}
+        hasMic={call.hasMic}
+        mediaNotice={call.mediaNotice}
+        remoteMediaState={call.remoteMediaState}
+        callSeconds={call.callSeconds}
+        onToggleAudio={call.toggleAudio}
+        onToggleVideo={call.toggleVideo}
+        onFlipCamera={call.flipCamera}
+        onToggleScreenShare={call.toggleScreenShare}
+        onEndCall={onLeaveCall}
+        onDismissNotice={call.dismissNotice}
+        extraBottomControl={
+          <button
+            type="button"
+            onClick={() => setShowFullChat(true)}
+            aria-label="Open full-screen AI chat"
+            title="Open full-screen AI chat"
+            className="flex min-h-[48px] min-w-[48px] items-center justify-center rounded-xl bg-[#1D222D] text-[#8FB0FF] transition-colors hover:bg-[#272E3C] hover:text-white sm:min-w-[52px]"
+          >
+            <MessageSquare className="h-5 w-5" />
+          </button>
+        }
+      />
 
-      {/* Private collapsible & resizable host copilot panel */}
+      {/* Private draggable Liquid Glass AI coach overlay */}
       <HostCopilotPanel
         size={panelSize}
         onSizeChange={setPanelSize}
         listeningStatus={listening.status}
-        isHolding={listening.isHolding}
+        isHostSpeaking={listening.isHostSpeaking}
         inGraceWindow={listening.inGraceWindow}
         interimText={listening.interimText}
         interimSpeaker={listening.interimSpeaker}
         isSpeechSupported={listening.isSupported}
         onStatusClick={handleStatusClick}
-        onStartHold={listening.startHold}
-        onEndHold={listening.endHold}
+        onToggleHostSpeaking={listening.toggleHostSpeaking}
         coachEntries={coachEntries}
         chatMessages={chatMessages}
         transcript={transcript}

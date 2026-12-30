@@ -1,8 +1,9 @@
-import {useEffect, useRef, useState} from 'react';
+import {useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState} from 'react';
 import {
   ChevronDown,
   ChevronUp,
   Ear,
+  GripHorizontal,
   Loader2,
   Maximize2,
   Mic,
@@ -10,6 +11,7 @@ import {
   Pause,
   Send,
   SlidersHorizontal,
+  X,
 } from 'lucide-react';
 import type {
   ChatMessage,
@@ -25,14 +27,13 @@ interface HostCopilotPanelProps {
   size: CopilotPanelSize;
   onSizeChange: (next: CopilotPanelSize) => void;
   listeningStatus: ListeningStatus;
-  isHolding: boolean;
+  isHostSpeaking: boolean;
   inGraceWindow: boolean;
   interimText: string;
   interimSpeaker: 'host' | 'them';
   isSpeechSupported: boolean;
   onStatusClick: () => void;
-  onStartHold: () => void;
-  onEndHold: () => void;
+  onToggleHostSpeaking: () => void;
   coachEntries: CoachEntry[];
   chatMessages: ChatMessage[];
   transcript: TranscriptEntry[];
@@ -43,55 +44,204 @@ interface HostCopilotPanelProps {
   onOpenSettings: () => void;
 }
 
-const STATUS_META: Record<
+const POSITION_STORAGE_KEY = 'clearline_glass_coach_pos_v1';
+const EDGE_MARGIN = 10;
+
+interface Position {
+  x: number;
+  y: number;
+}
+
+function getDefaultPosition(): Position {
+  if (typeof window === 'undefined') return {x: 12, y: 74};
+  const width = Math.min(window.innerWidth - EDGE_MARGIN * 2, 360);
+  return {
+    x: Math.max(EDGE_MARGIN, Math.round((window.innerWidth - width) / 2)),
+    y: 74,
+  };
+}
+
+function loadSavedPosition(): Position {
+  if (typeof window === 'undefined') return {x: 12, y: 74};
+  try {
+    const raw = localStorage.getItem(POSITION_STORAGE_KEY);
+    if (!raw) return getDefaultPosition();
+    const parsed = JSON.parse(raw) as Partial<Position>;
+    if (typeof parsed.x === 'number' && typeof parsed.y === 'number') {
+      return {x: parsed.x, y: parsed.y};
+    }
+  } catch {
+    // ignore invalid saved state
+  }
+  return getDefaultPosition();
+}
+
+function clampPosition(pos: Position, elWidth: number, elHeight: number): Position {
+  const vw = typeof window !== 'undefined' ? window.innerWidth : 390;
+  const vh = typeof window !== 'undefined' ? window.innerHeight : 844;
+  const maxX = Math.max(EDGE_MARGIN, vw - elWidth - EDGE_MARGIN);
+  const maxY = Math.max(EDGE_MARGIN, vh - elHeight - EDGE_MARGIN);
+  return {
+    x: Math.round(Math.min(Math.max(EDGE_MARGIN, pos.x), maxX)),
+    y: Math.round(Math.min(Math.max(EDGE_MARGIN, pos.y), maxY)),
+  };
+}
+
+function getWordDelayMs(word: string): number {
+  const base = 215;
+  const lenBonus = Math.min(120, Math.max(0, word.length - 4) * 18);
+  const pauseBonus = /[.!?]$/.test(word) ? 260 : /[,;:—]$/.test(word) ? 130 : 0;
+  return base + lenBonus + pauseBonus;
+}
+
+function useReducedMotion(): boolean {
+  const [reduced, setReduced] = useState(false);
+  useEffect(() => {
+    if (typeof window === 'undefined' || !window.matchMedia) return;
+    const mq = window.matchMedia('(prefers-reduced-motion: reduce)');
+    const sync = () => setReduced(mq.matches);
+    sync();
+    mq.addEventListener('change', sync);
+    return () => mq.removeEventListener('change', sync);
+  }, []);
+  return reduced;
+}
+
+function StatusIcon({icon}: {icon: 'ear' | 'mic' | 'muted' | 'paused'}) {
+  if (icon === 'ear') return <Ear className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />;
+  if (icon === 'mic') return <Mic className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />;
+  if (icon === 'muted') return <MicOff className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />;
+  return <Pause className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />;
+}
+
+const STATUS_SHORT: Record<
   ListeningStatus,
-  {label: string; shortLabel: string; className: string; icon: 'ear' | 'mic' | 'muted' | 'paused'}
+  {label: string; tone: string; icon: 'ear' | 'mic' | 'muted' | 'paused'}
 > = {
   listening: {
-    label: 'Listening to client',
-    shortLabel: 'Listening',
-    className: 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30',
+    label: 'Listening',
+    tone: 'text-emerald-300',
     icon: 'ear',
   },
   host_speaking: {
-    label: 'You speaking · logged',
-    shortLabel: 'You speaking',
-    className: 'bg-amber-500/15 text-amber-300 border-amber-500/30',
+    label: 'You',
+    tone: 'text-amber-300',
     icon: 'mic',
   },
   muted: {
-    label: 'Mic muted',
-    shortLabel: 'Muted',
-    className: 'bg-red-500/15 text-red-300 border-red-500/30',
+    label: 'Muted',
+    tone: 'text-red-300',
     icon: 'muted',
   },
   paused: {
-    label: 'Paused · tap to resume',
-    shortLabel: 'Paused',
-    className: 'bg-slate-500/20 text-slate-300 border-white/15',
+    label: 'Paused',
+    tone: 'text-slate-300',
     icon: 'paused',
   },
 };
 
-function StatusIcon({icon}: {icon: 'ear' | 'mic' | 'muted' | 'paused'}) {
-  if (icon === 'ear') return <Ear className="h-3.5 w-3.5" aria-hidden="true" />;
-  if (icon === 'mic') return <Mic className="h-3.5 w-3.5" aria-hidden="true" />;
-  if (icon === 'muted') return <MicOff className="h-3.5 w-3.5" aria-hidden="true" />;
-  return <Pause className="h-3.5 w-3.5" aria-hidden="true" />;
+interface TeleprompterTextProps {
+  id: string;
+  text: string;
+}
+
+/**
+ * Progressively fills each word into crisp bold white as the host reads aloud,
+ * using an invisible bold sizing layer per word so lines never jump sideways.
+ */
+function TeleprompterText({id, text}: TeleprompterTextProps) {
+  const reducedMotion = useReducedMotion();
+  const words = useMemo(() => text.trim().split(/\s+/).filter(Boolean), [text]);
+  const [filledCount, setFilledCount] = useState(() => (reducedMotion ? words.length : 0));
+  const [runToken, setRunToken] = useState(0);
+
+  useEffect(() => {
+    if (reducedMotion) {
+      setFilledCount(words.length);
+      return;
+    }
+    setFilledCount(1);
+    let cancelled = false;
+    let timerId: number | null = null;
+    let idx = 1;
+
+    const tick = () => {
+      if (cancelled || idx >= words.length) return;
+      const delay = getWordDelayMs(words[idx - 1] ?? '');
+      timerId = window.setTimeout(() => {
+        if (cancelled) return;
+        idx += 1;
+        setFilledCount(idx);
+        tick();
+      }, delay);
+    };
+
+    tick();
+
+    return () => {
+      cancelled = true;
+      if (timerId !== null) window.clearTimeout(timerId);
+    };
+  }, [id, words, reducedMotion, runToken]);
+
+  const handleTap = () => {
+    if (filledCount < words.length) {
+      setFilledCount(words.length);
+    } else {
+      setRunToken((n) => n + 1);
+    }
+  };
+
+  return (
+    <button
+      type="button"
+      onClick={handleTap}
+      title={filledCount < words.length ? 'Tap to show all bold' : 'Tap to replay reading highlight'}
+      className="block w-full text-left text-[17px] leading-[1.42] tracking-[-0.01em] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/40 rounded-lg"
+    >
+      {words.map((word, index) => {
+        const isFilled = index < filledCount;
+        const isCurrent = index === filledCount - 1 && filledCount < words.length;
+        return (
+          <span key={`${id}-${index}`}>
+            <span className="inline-grid align-baseline">
+              <span
+                className="col-start-1 row-start-1 invisible select-none font-bold"
+                aria-hidden="true"
+              >
+                {word}
+              </span>
+              <span
+                className={`col-start-1 row-start-1 transition-[opacity,color] duration-200 ${
+                  isFilled
+                    ? isCurrent
+                      ? 'font-bold text-white opacity-100 [text-shadow:0_0_14px_rgba(255,255,255,0.45)]'
+                      : 'font-bold text-white opacity-100'
+                    : 'font-normal text-white/40 opacity-90'
+                }`}
+              >
+                {word}
+              </span>
+            </span>
+            {index < words.length - 1 ? ' ' : ''}
+          </span>
+        );
+      })}
+    </button>
+  );
 }
 
 export function HostCopilotPanel({
   size,
   onSizeChange,
   listeningStatus,
-  isHolding,
+  isHostSpeaking,
   inGraceWindow,
   interimText,
   interimSpeaker,
   isSpeechSupported,
   onStatusClick,
-  onStartHold,
-  onEndHold,
+  onToggleHostSpeaking,
   coachEntries,
   chatMessages,
   transcript,
@@ -103,35 +253,130 @@ export function HostCopilotPanel({
 }: HostCopilotPanelProps) {
   const [mode, setMode] = useState<CopilotInputMode>('they_said');
   const [inputText, setInputText] = useState('');
-  const [mobileHeight, setMobileHeight] = useState(280);
-  const [desktopWidth, setDesktopWidth] = useState(370);
-  const [isDesktop, setIsDesktop] = useState(
-    typeof window !== 'undefined' ? window.innerWidth >= 1024 : true,
-  );
-  const dragStateRef = useRef<{startCoord: number; startSize: number} | null>(null);
-  const threadEndRef = useRef<HTMLDivElement | null>(null);
+  const [showControls, setShowControls] = useState(false);
+  const [position, setPosition] = useState<Position>(loadSavedPosition);
+  const [isDragging, setIsDragging] = useState(false);
 
-  const latestSuggestion =
+  const panelRef = useRef<HTMLDivElement | null>(null);
+  const dragRef = useRef<{
+    pointerId: number;
+    startX: number;
+    startY: number;
+    originX: number;
+    originY: number;
+    moved: boolean;
+  } | null>(null);
+  const chatEndRef = useRef<HTMLDivElement | null>(null);
+
+  const latestCoach =
     [...coachEntries].reverse().find((e) => e.kind === 'suggestion') ??
     coachEntries[coachEntries.length - 1] ??
     null;
 
-  useEffect(() => {
-    if (mode === 'ask_ai') {
-      threadEndRef.current?.scrollIntoView({behavior: 'smooth'});
-    }
-  }, [mode, chatMessages.length, isLoading]);
+  const latestChatReply =
+    [...chatMessages].reverse().find((m) => m.role === 'assistant') ?? null;
 
-  useEffect(() => {
-    const mq = window.matchMedia('(min-width: 1024px)');
-    const onChange = () => setIsDesktop(mq.matches);
-    onChange();
-    mq.addEventListener('change', onChange);
-    return () => mq.removeEventListener('change', onChange);
+  const hasActiveReply = Boolean(latestCoach || isLoading);
+  const statusMeta = STATUS_SHORT[listeningStatus];
+
+  // Clamp inside viewport whenever size, reply content, or screen dimensions change
+  const reclamp = useCallback(() => {
+    const el = panelRef.current;
+    if (!el) return;
+    const rect = el.getBoundingClientRect();
+    setPosition((prev) => {
+      const next = clampPosition(prev, rect.width, rect.height);
+      if (next.x === prev.x && next.y === prev.y) return prev;
+      return next;
+    });
   }, []);
 
-  const latestCoach = latestSuggestion;
-  const statusMeta = STATUS_META[listeningStatus];
+  useLayoutEffect(() => {
+    reclamp();
+  }, [
+    reclamp,
+    size,
+    showControls,
+    mode,
+    isLoading,
+    latestCoach?.id,
+    latestCoach?.reply,
+    latestChatReply?.id,
+    interimText,
+  ]);
+
+  useEffect(() => {
+    const onResize = () => reclamp();
+    window.addEventListener('resize', onResize);
+    window.addEventListener('orientationchange', onResize);
+
+    const el = panelRef.current;
+    let observer: ResizeObserver | null = null;
+    if (el && typeof ResizeObserver !== 'undefined') {
+      observer = new ResizeObserver(() => reclamp());
+      observer.observe(el);
+    }
+
+    return () => {
+      window.removeEventListener('resize', onResize);
+      window.removeEventListener('orientationchange', onResize);
+      observer?.disconnect();
+    };
+  }, [reclamp]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(POSITION_STORAGE_KEY, JSON.stringify(position));
+    } catch {
+      // ignore storage errors
+    }
+  }, [position]);
+
+  useEffect(() => {
+    if (showControls && mode === 'ask_ai') {
+      chatEndRef.current?.scrollIntoView({behavior: 'smooth'});
+    }
+  }, [showControls, mode, chatMessages.length, isLoading]);
+
+  const handleDragStart = (e: React.PointerEvent<HTMLElement>) => {
+    const target = e.target as HTMLElement;
+    if (target.closest('button, input, textarea, a')) return;
+    e.currentTarget.setPointerCapture(e.pointerId);
+    dragRef.current = {
+      pointerId: e.pointerId,
+      startX: e.clientX,
+      startY: e.clientY,
+      originX: position.x,
+      originY: position.y,
+      moved: false,
+    };
+    setIsDragging(true);
+  };
+
+  const handleDragMove = (e: React.PointerEvent<HTMLElement>) => {
+    const d = dragRef.current;
+    if (!d || d.pointerId !== e.pointerId) return;
+    const dx = e.clientX - d.startX;
+    const dy = e.clientY - d.startY;
+    if (Math.abs(dx) > 3 || Math.abs(dy) > 3) d.moved = true;
+    const el = panelRef.current;
+    const rect = el?.getBoundingClientRect();
+    const w = rect?.width ?? 320;
+    const h = rect?.height ?? 56;
+    setPosition(clampPosition({x: d.originX + dx, y: d.originY + dy}, w, h));
+  };
+
+  const handleDragEnd = (e: React.PointerEvent<HTMLElement>) => {
+    const d = dragRef.current;
+    if (!d || d.pointerId !== e.pointerId) return;
+    dragRef.current = null;
+    setIsDragging(false);
+    try {
+      e.currentTarget.releasePointerCapture(e.pointerId);
+    } catch {
+      // ignore if already released
+    }
+  };
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
@@ -139,295 +384,185 @@ export function HostCopilotPanel({
     if (!trimmed || isLoading) return;
     onSubmitInput(trimmed, mode);
     setInputText('');
-  };
-
-  // Drag resize handlers
-  const handleResizePointerDown = (e: React.PointerEvent) => {
-    e.currentTarget.setPointerCapture(e.pointerId);
-    dragStateRef.current = {
-      startCoord: isDesktop ? e.clientX : e.clientY,
-      startSize: isDesktop
-        ? size === 'expanded'
-          ? Math.max(desktopWidth, 440)
-          : desktopWidth
-        : size === 'expanded'
-          ? Math.max(mobileHeight, Math.round(window.innerHeight * 0.52))
-          : mobileHeight,
-    };
-  };
-
-  const handleResizePointerMove = (e: React.PointerEvent) => {
-    const state = dragStateRef.current;
-    if (!state) return;
-    if (isDesktop) {
-      const delta = state.startCoord - e.clientX;
-      const next = Math.max(300, Math.min(580, state.startSize + delta));
-      setDesktopWidth(next);
-      if (next >= 440 && size === 'compact') onSizeChange('expanded');
-    } else {
-      const delta = state.startCoord - e.clientY;
-      const maxH = Math.round(window.innerHeight * 0.72);
-      const next = Math.max(190, Math.min(maxH, state.startSize + delta));
-      setMobileHeight(next);
-      if (next >= Math.round(window.innerHeight * 0.45) && size === 'compact') {
-        onSizeChange('expanded');
-      }
+    if (mode === 'they_said') {
+      setShowControls(false);
     }
   };
 
-  const handleResizePointerUp = () => {
-    dragStateRef.current = null;
+  const toggleControls = () => {
+    setShowControls((prev) => {
+      const next = !prev;
+      if (next && size === 'collapsed') onSizeChange('compact');
+      return next;
+    });
   };
 
-  const cycleExpand = () => {
-    if (size === 'compact') {
-      onSizeChange('expanded');
-      if (isDesktop) setDesktopWidth((w) => Math.max(w, 460));
-      else setMobileHeight((h) => Math.max(h, Math.round(window.innerHeight * 0.56)));
-    } else {
-      onSizeChange('compact');
-      if (isDesktop) setDesktopWidth(360);
-      else setMobileHeight(280);
-    }
-  };
-
-  // Collapsed compact bar tucked cleanly out of the way
+  // Collapsed state: tiny draggable Liquid Glass handle anywhere on screen
   if (size === 'collapsed') {
     return (
-      <div className="border-t border-white/10 bg-[#0F1218] px-3 py-2 lg:border-l lg:border-t-0 lg:px-2 lg:py-4">
-        <div className="flex items-center justify-between gap-2 lg:flex-col lg:h-full">
-          <button
-            type="button"
-            onClick={onStatusClick}
-            title={statusMeta.label}
-            className={`inline-flex min-h-[38px] items-center gap-1.5 rounded-xl border px-3 text-xs font-medium transition-colors whitespace-nowrap ${statusMeta.className}`}
-          >
-            <StatusIcon icon={statusMeta.icon} />
-            <span className="lg:hidden">{statusMeta.shortLabel}</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => onSizeChange('compact')}
-            className="inline-flex min-h-[38px] items-center gap-1.5 rounded-xl bg-[#4F7CFF] px-3.5 text-xs font-semibold text-white transition-colors hover:bg-[#3F6DF5] whitespace-nowrap lg:[writing-mode:vertical-rl] lg:px-2 lg:py-4"
-          >
-            <ChevronUp className="h-4 w-4 lg:-rotate-90" aria-hidden="true" />
-            <span>Copilot</span>
-          </button>
-        </div>
+      <div
+        ref={panelRef}
+        style={{transform: `translate3d(${position.x}px, ${position.y}px, 0)`}}
+        onPointerDown={handleDragStart}
+        onPointerMove={handleDragMove}
+        onPointerUp={handleDragEnd}
+        onPointerCancel={handleDragEnd}
+        className={`fixed left-0 top-0 z-30 flex touch-none select-none items-center gap-1 rounded-full border border-white/25 bg-[linear-gradient(155deg,rgba(255,255,255,0.2)_0%,rgba(16,20,30,0.68)_100%)] py-1 pl-2.5 pr-1 shadow-[0_14px_38px_rgba(0,0,0,0.45),inset_0_1px_0_rgba(255,255,255,0.34)] backdrop-blur-2xl ${
+          isDragging ? 'cursor-grabbing scale-[1.03]' : 'cursor-grab'
+        } transition-transform duration-150`}
+      >
+        <GripHorizontal className="h-4 w-4 shrink-0 text-white/60" aria-hidden="true" />
+        <button
+          type="button"
+          onClick={() => onSizeChange('compact')}
+          className="inline-flex min-h-[38px] items-center gap-1.5 rounded-full bg-white/15 px-3 text-xs font-semibold text-white transition-colors hover:bg-white/25 whitespace-nowrap"
+        >
+          <StatusIcon icon={statusMeta.icon} />
+          <span>AI Coach</span>
+        </button>
       </div>
     );
   }
 
-  const panelInlineSize: React.CSSProperties = isDesktop
-    ? {width: `${desktopWidth}px`}
-    : {height: `${mobileHeight}px`};
-
   return (
     <aside
-      aria-label="Private host copilot"
-      style={panelInlineSize}
-      className="relative flex shrink-0 flex-col border-t border-white/10 bg-[#0F1218] lg:h-full lg:border-l lg:border-t-0"
+      ref={panelRef}
+      aria-label="Floating AI coach"
+      style={{transform: `translate3d(${position.x}px, ${position.y}px, 0)`}}
+      className={`fixed left-0 top-0 z-30 flex w-[min(calc(100vw-20px),368px)] flex-col overflow-hidden rounded-[26px] border border-white/[0.22] bg-[linear-gradient(155deg,rgba(255,255,255,0.16)_0%,rgba(20,25,36,0.58)_42%,rgba(10,13,20,0.72)_100%)] shadow-[0_20px_54px_rgba(0,0,0,0.52),inset_0_1px_0_rgba(255,255,255,0.34),inset_0_-1px_0_rgba(255,255,255,0.08)] backdrop-blur-2xl ${
+        isDragging ? 'cursor-grabbing ring-1 ring-white/30' : ''
+      }`}
     >
-      {/* Resizable drag handle */}
+      {/* Ultra-slim draggable top bar — always thin & easy to move anywhere */}
       <div
-        role="separator"
-        aria-orientation={isDesktop ? 'vertical' : 'horizontal'}
-        aria-label="Resize copilot panel"
-        onPointerDown={handleResizePointerDown}
-        onPointerMove={handleResizePointerMove}
-        onPointerUp={handleResizePointerUp}
-        onPointerCancel={handleResizePointerUp}
-        className={`flex shrink-0 touch-none select-none items-center justify-center ${
-          isDesktop
-            ? 'absolute inset-y-0 -left-2 z-30 w-4 cursor-col-resize hover:bg-[#4F7CFF]/20'
-            : 'h-5 w-full cursor-row-resize'
+        onPointerDown={handleDragStart}
+        onPointerMove={handleDragMove}
+        onPointerUp={handleDragEnd}
+        onPointerCancel={handleDragEnd}
+        className={`flex min-h-[44px] shrink-0 touch-none select-none items-center justify-between gap-1.5 px-2.5 py-1.5 ${
+          isDragging ? 'cursor-grabbing' : 'cursor-grab'
         }`}
       >
-        <div
-          className={`rounded-full bg-white/20 ${isDesktop ? 'h-12 w-1' : 'h-1 w-12'}`}
-          aria-hidden="true"
-        />
-      </div>
+        <div className="flex min-w-0 items-center gap-1">
+          <GripHorizontal
+            className="h-4 w-4 shrink-0 text-white/45"
+            aria-hidden="true"
+          />
 
-      {/* Panel Header */}
-      <div className="flex shrink-0 items-center justify-between gap-2 border-b border-white/[0.07] px-3.5 py-2.5">
-        <div className="flex min-w-0 items-center gap-2">
+          {/* Listening / pause toggle */}
           <button
             type="button"
             onClick={onStatusClick}
-            title="Click to pause or resume listening"
-            className={`inline-flex min-h-[34px] items-center gap-1.5 rounded-lg border px-2.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${statusMeta.className}`}
+            title={
+              listeningStatus === 'muted'
+                ? 'Tap to unmute microphone'
+                : 'Tap to pause or resume listening'
+            }
+            className={`inline-flex min-h-[34px] items-center gap-1 rounded-full px-2.5 text-xs font-medium transition-colors hover:bg-white/15 whitespace-nowrap shrink-0 ${statusMeta.tone}`}
           >
             <StatusIcon icon={statusMeta.icon} />
-            <span className="truncate">{statusMeta.label}</span>
+            <span>{statusMeta.label}</span>
+          </button>
+
+          {/* Hands-free speaker toggle (replaces Hold Now) */}
+          <button
+            type="button"
+            onClick={onToggleHostSpeaking}
+            aria-pressed={isHostSpeaking}
+            title="Tap when you talk so the AI logs your words quietly. Tap again when the client talks."
+            className={`inline-flex min-h-[34px] items-center gap-1 rounded-full border px-2.5 text-xs font-semibold transition-all whitespace-nowrap shrink-0 active:scale-[0.97] ${
+              isHostSpeaking
+                ? 'border-amber-300/60 bg-amber-400/30 text-amber-50 shadow-[0_0_16px_rgba(251,191,36,0.28)]'
+                : inGraceWindow
+                  ? 'border-amber-300/35 bg-amber-400/15 text-amber-100'
+                  : 'border-white/20 bg-white/10 text-white/90 hover:bg-white/20'
+            }`}
+          >
+            <Mic className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+            <span>
+              {isHostSpeaking ? 'You ON' : inGraceWindow ? 'Switching…' : 'My turn'}
+            </span>
           </button>
         </div>
 
-        <div className="flex items-center gap-1 shrink-0">
+        <div className="flex items-center gap-0.5 shrink-0">
           <button
             type="button"
-            onClick={onOpenSettings}
-            title="Copilot settings"
-            aria-label="Copilot settings"
-            className="flex min-h-[34px] min-w-[34px] items-center justify-center rounded-lg text-slate-400 transition-colors hover:bg-white/5 hover:text-white"
+            onClick={toggleControls}
+            aria-expanded={showControls}
+            aria-label={showControls ? 'Hide actions & input' : 'Show actions & input'}
+            title={showControls ? 'Hide actions & input' : 'Type or quick actions'}
+            className={`flex min-h-[34px] min-w-[34px] items-center justify-center rounded-full transition-colors ${
+              showControls
+                ? 'bg-white/25 text-white'
+                : 'text-white/75 hover:bg-white/15 hover:text-white'
+            }`}
           >
-            <SlidersHorizontal className="h-4 w-4" />
-          </button>
-          <button
-            type="button"
-            onClick={onOpenFullChat}
-            title="Open full-screen AI chat"
-            aria-label="Open full-screen AI chat"
-            className="flex min-h-[34px] min-w-[34px] items-center justify-center rounded-lg text-slate-400 transition-colors hover:bg-white/5 hover:text-white"
-          >
-            <Maximize2 className="h-4 w-4" />
-          </button>
-          <button
-            type="button"
-            onClick={cycleExpand}
-            title={size === 'expanded' ? 'Compact view' : 'Expand panel'}
-            aria-label={size === 'expanded' ? 'Compact view' : 'Expand panel'}
-            className="flex min-h-[34px] min-w-[34px] items-center justify-center rounded-lg text-slate-400 transition-colors hover:bg-white/5 hover:text-white"
-          >
-            {size === 'expanded' ? (
-              <ChevronDown className="h-4 w-4" />
+            {showControls ? (
+              <ChevronUp className="h-4 w-4" aria-hidden="true" />
             ) : (
-              <ChevronUp className="h-4 w-4" />
+              <ChevronDown className="h-4 w-4" aria-hidden="true" />
             )}
           </button>
+
           <button
             type="button"
             onClick={() => onSizeChange('collapsed')}
-            title="Collapse panel"
-            aria-label="Collapse panel"
-            className="flex min-h-[34px] items-center rounded-lg px-2 text-xs font-medium text-slate-400 transition-colors hover:bg-white/5 hover:text-white"
+            aria-label="Minimize AI coach"
+            title="Minimize"
+            className="flex min-h-[34px] min-w-[34px] items-center justify-center rounded-full text-white/65 transition-colors hover:bg-white/15 hover:text-white"
           >
-            Hide
+            <X className="h-4 w-4" aria-hidden="true" />
           </button>
         </div>
       </div>
 
-      {/* Scrollable Coaching / Chat Body */}
-      <div className="scrollbar-subtle flex-1 space-y-3 overflow-y-auto px-3.5 py-3">
-        {mode === 'ask_ai' ? (
-          <div className="space-y-2.5">
-            {chatMessages.length === 0 ? (
-              <div className="rounded-2xl border border-white/[0.08] bg-[#161B24] p-3.5">
-                <p className="text-sm leading-relaxed text-slate-300">
-                  Chat freely like normal—plan your next move, brainstorm, or ask anything privately. Your conversation carries over to full-screen chat too.
-                </p>
-              </div>
-            ) : (
-              chatMessages.map((msg) => (
-                <div
-                  key={msg.id}
-                  className={`flex ${msg.role === 'user' ? 'justify-end' : 'justify-start'}`}
-                >
-                  <div
-                    className={`max-w-[90%] rounded-2xl px-3 py-2 text-xs leading-relaxed whitespace-pre-wrap ${
-                      msg.role === 'user'
-                        ? 'bg-[#4F7CFF] text-white'
-                        : 'border border-white/[0.08] bg-[#161B24] text-slate-100'
-                    }`}
-                  >
-                    <div>{msg.text}</div>
-                    {msg.role === 'assistant' && msg.source === 'fallback' && msg.fallbackReason && (
-                      <p className="mt-1.5 text-[11px] text-amber-300/80">
-                        {msg.fallbackReason}
-                      </p>
-                    )}
-                  </div>
-                </div>
-              ))
-            )}
-            {isLoading && (
-              <div className="flex justify-start">
-                <div className="inline-flex items-center gap-2 rounded-2xl border border-white/[0.08] bg-[#161B24] px-3 py-2 text-xs text-slate-300">
-                  <Loader2 className="h-3.5 w-3.5 animate-spin text-[#4F7CFF]" aria-hidden="true" />
-                  <span>Thinking…</span>
-                </div>
-              </div>
-            )}
-            <div ref={threadEndRef} />
-          </div>
-        ) : (
-          <>
-            {/* Live suggested reply card */}
-            <div className="rounded-2xl border border-white/[0.08] bg-[#161B24] p-3.5">
-              <div className="flex items-center justify-between gap-2">
-                <span className="text-[11px] font-medium text-slate-400">
-                  Say this next
-                </span>
-                {latestCoach?.source === 'fallback' && (
-                  <span className="text-[11px] text-slate-500">Built-in</span>
-                )}
-              </div>
+      {/* Auto-sizing teleprompter body — thin/hidden when idle, expands cleanly for full reply with zero scrolling */}
+      {(hasActiveReply || interimText) && (
+        <div className="border-t border-white/[0.12] px-4 pb-3.5 pt-2.5">
+          {isLoading && (
+            <div className="flex items-center gap-2 text-sm font-medium text-white/85">
+              <Loader2 className="h-4 w-4 animate-spin text-sky-300 shrink-0" aria-hidden="true" />
+              <span>Drafting reply…</span>
+            </div>
+          )}
 
-              {isLoading ? (
-                <div className="mt-2 flex items-center gap-2 text-sm text-slate-300">
-                  <Loader2 className="h-4 w-4 animate-spin text-[#4F7CFF]" aria-hidden="true" />
-                  <span>Drafting reply…</span>
-                </div>
-              ) : latestCoach ? (
-                <>
-                  <p className="mt-1.5 text-[15px] font-medium leading-snug text-white">
-                    {latestCoach.reply}
-                  </p>
-                  {latestCoach.source === 'fallback' && latestCoach.fallbackReason && (
-                    <p className="mt-2 text-[11px] text-amber-300/80">
-                      {latestCoach.fallbackReason}
-                    </p>
-                  )}
-                </>
-              ) : (
-                <p className="mt-1.5 text-sm leading-relaxed text-slate-400">
-                  {isSpeechSupported
-                    ? 'Listening for the client. Hold Now when you speak so your words are logged quietly without triggering a reply.'
-                    : 'Live voice capture isn’t supported in this browser. Type what the client said below or tap a quick action.'}
+          {!isLoading && latestCoach && (
+            <div>
+              <TeleprompterText id={latestCoach.id} text={latestCoach.reply} />
+              {latestCoach.source === 'fallback' && latestCoach.fallbackReason && (
+                <p className="mt-1.5 text-[11px] leading-snug text-amber-200/85">
+                  {latestCoach.fallbackReason}
                 </p>
               )}
             </div>
+          )}
 
-            {/* Live interim caption when hearing speech */}
-            {interimText && (
-              <p className="truncate px-1 text-xs text-slate-400">
-                <span className="font-medium text-slate-300">
-                  {interimSpeaker === 'host' ? 'You:' : 'Client:'}
-                </span>{' '}
-                {interimText}
-              </p>
-            )}
-
-            {/* Hold Now tactile button */}
-            <button
-              type="button"
-              onPointerDown={onStartHold}
-              onPointerUp={onEndHold}
-              onPointerLeave={onEndHold}
-              onPointerCancel={onEndHold}
-              className={`flex min-h-[48px] w-full touch-none select-none items-center justify-center gap-2 rounded-xl border text-sm font-semibold transition-colors ${
-                isHolding
-                  ? 'border-amber-400 bg-amber-500/25 text-amber-100'
-                  : inGraceWindow
-                    ? 'border-amber-500/40 bg-amber-500/15 text-amber-200'
-                    : 'border-white/10 bg-[#1B202A] text-slate-100 hover:bg-[#242B38]'
-              }`}
-            >
-              <Mic className="h-4 w-4" aria-hidden="true" />
-              <span>
-                {isHolding
-                  ? 'Holding — you are speaking'
-                  : inGraceWindow
-                    ? 'Finishing your turn…'
-                    : 'Hold Now'}
-              </span>
-            </button>
-            <p className="-mt-1.5 px-1 text-center text-[11px] text-slate-500">
-              Hold while you speak (or hold Space). Release when the client talks.
+          {interimText && (
+            <p className={`${hasActiveReply ? 'mt-2' : ''} truncate text-xs text-white/60`}>
+              <span className="font-medium text-white/80">
+                {interimSpeaker === 'host' ? 'You:' : 'Client:'}
+              </span>{' '}
+              {interimText}
             </p>
+          )}
+        </div>
+      )}
 
-            {/* One-tap Quick Actions */}
+      {/* Quiet hint only when panel controls are open and no reply yet */}
+      {!hasActiveReply && !interimText && showControls && (
+        <div className="border-t border-white/[0.10] px-4 py-2 text-xs leading-snug text-white/65">
+          {isSpeechSupported
+            ? 'Ready. Tap My turn when you speak, or tap again when the client speaks.'
+            : 'Type what the client said below or tap a quick action.'}
+        </div>
+      )}
+
+      {/* Expandable drawer for Quick Actions, Ask AI / Client said input, Full Chat & Settings */}
+      {showControls && (
+        <div className="space-y-2.5 border-t border-white/[0.12] bg-black/25 px-3 pb-3 pt-2.5">
+          {/* Quick Actions */}
+          {mode === 'they_said' && (
             <div className="grid grid-cols-4 gap-1.5">
               {(
                 [
@@ -441,90 +576,129 @@ export function HostCopilotPanel({
                   key={btn.id}
                   type="button"
                   disabled={isLoading}
-                  onClick={() => onQuickAction(btn.id)}
-                  className="min-h-[40px] rounded-xl border border-white/[0.08] bg-[#14181F] px-1.5 text-xs font-medium text-slate-200 transition-colors hover:border-white/20 hover:bg-[#1B202A] hover:text-white disabled:opacity-40 whitespace-nowrap"
+                  onClick={() => {
+                    onQuickAction(btn.id);
+                    setShowControls(false);
+                  }}
+                  className="min-h-[38px] rounded-xl border border-white/15 bg-white/10 px-1.5 text-xs font-medium text-white transition-colors hover:bg-white/20 disabled:opacity-40 whitespace-nowrap"
                 >
                   {btn.label}
                 </button>
               ))}
             </div>
-          </>
-        )}
+          )}
 
-        {/* Expanded view: recent transcript & previous replies (only in Client said mode) */}
-        {mode === 'they_said' && size === 'expanded' && (transcript.length > 0 || coachEntries.length > 1) && (
-          <div className="space-y-2 border-t border-white/[0.07] pt-3">
-            <p className="text-xs font-medium text-slate-400">Recent call notes</p>
-            <div className="space-y-1.5">
-              {transcript.slice(-6).map((entry) => (
-                <div
-                  key={entry.id}
-                  className="rounded-lg bg-[#14181F] px-3 py-2 text-xs leading-relaxed text-slate-300"
-                >
-                  <span
-                    className={`font-semibold ${
-                      entry.speaker === 'host' ? 'text-amber-300' : 'text-emerald-300'
-                    }`}
+          {/* Compact chat history when Ask AI mode is selected */}
+          {mode === 'ask_ai' && (
+            <div className="scrollbar-subtle max-h-40 space-y-2 overflow-y-auto rounded-2xl border border-white/10 bg-black/25 p-2.5">
+              {chatMessages.length === 0 ? (
+                <p className="text-xs leading-relaxed text-white/65">
+                  Ask anything privately or plan your next line.
+                </p>
+              ) : (
+                chatMessages.slice(-8).map((msg) => (
+                  <div
+                    key={msg.id}
+                    className={`flex ${msg.role === 'user' ? 'justify-end' : 'justify-start'}`}
                   >
-                    {entry.speaker === 'host' ? 'You' : 'Client'}:
-                  </span>{' '}
-                  {entry.text}
-                </div>
-              ))}
+                    <div
+                      className={`max-w-[90%] rounded-2xl px-3 py-1.5 text-xs leading-relaxed whitespace-pre-wrap ${
+                        msg.role === 'user'
+                          ? 'bg-[#4F7CFF]/90 text-white'
+                          : 'bg-white/12 text-white'
+                      }`}
+                    >
+                      {msg.text}
+                    </div>
+                  </div>
+                ))
+              )}
+              <div ref={chatEndRef} />
             </div>
+          )}
+
+          {/* Recent call notes toggle hint inside Client said mode */}
+          {mode === 'they_said' && transcript.length > 0 && (
+            <div className="flex items-center justify-between px-1 text-[11px] text-white/55">
+              <span className="truncate">
+                Last: {transcript[transcript.length - 1]?.speaker === 'host' ? 'You' : 'Client'} —{' '}
+                {transcript[transcript.length - 1]?.text}
+              </span>
+            </div>
+          )}
+
+          {/* Mode switch + utility icons */}
+          <div className="flex items-center gap-1.5">
+            <div className="flex flex-1 items-center gap-1 rounded-full bg-white/10 p-0.5">
+              <button
+                type="button"
+                onClick={() => setMode('they_said')}
+                className={`min-h-[30px] flex-1 rounded-full text-xs font-medium transition-colors whitespace-nowrap ${
+                  mode === 'they_said'
+                    ? 'bg-white/25 text-white'
+                    : 'text-white/65 hover:text-white'
+                }`}
+              >
+                Client said
+              </button>
+              <button
+                type="button"
+                onClick={() => setMode('ask_ai')}
+                className={`min-h-[30px] flex-1 rounded-full text-xs font-medium transition-colors whitespace-nowrap ${
+                  mode === 'ask_ai'
+                    ? 'bg-white/25 text-white'
+                    : 'text-white/65 hover:text-white'
+                }`}
+              >
+                Ask AI
+              </button>
+            </div>
+
+            <button
+              type="button"
+              onClick={onOpenSettings}
+              aria-label="Copilot settings"
+              title="Settings"
+              className="flex min-h-[34px] min-w-[34px] items-center justify-center rounded-full bg-white/10 text-white/80 transition-colors hover:bg-white/20 hover:text-white shrink-0"
+            >
+              <SlidersHorizontal className="h-3.5 w-3.5" aria-hidden="true" />
+            </button>
+
+            <button
+              type="button"
+              onClick={onOpenFullChat}
+              aria-label="Open full-screen AI chat"
+              title="Full chat"
+              className="flex min-h-[34px] min-w-[34px] items-center justify-center rounded-full bg-white/10 text-white/80 transition-colors hover:bg-white/20 hover:text-white shrink-0"
+            >
+              <Maximize2 className="h-3.5 w-3.5" aria-hidden="true" />
+            </button>
           </div>
-        )}
-      </div>
 
-      {/* Dual input composer */}
-      <div className="pb-safe shrink-0 border-t border-white/[0.08] bg-[#0B0D11] px-3.5 pt-2.5">
-        <div className="mb-2 flex items-center gap-1 rounded-lg bg-[#14181F] p-1">
-          <button
-            type="button"
-            onClick={() => setMode('they_said')}
-            className={`min-h-[30px] flex-1 rounded-md text-xs font-medium transition-colors ${
-              mode === 'they_said'
-                ? 'bg-[#232A38] text-white'
-                : 'text-slate-400 hover:text-slate-200'
-            }`}
-          >
-            Client said
-          </button>
-          <button
-            type="button"
-            onClick={() => setMode('ask_ai')}
-            className={`min-h-[30px] flex-1 rounded-md text-xs font-medium transition-colors ${
-              mode === 'ask_ai'
-                ? 'bg-[#232A38] text-white'
-                : 'text-slate-400 hover:text-slate-200'
-            }`}
-          >
-            Ask AI
-          </button>
+          {/* Input composer */}
+          <form onSubmit={handleSubmit} className="flex items-center gap-1.5">
+            <input
+              type="text"
+              value={inputText}
+              onChange={(e) => setInputText(e.target.value)}
+              placeholder={
+                mode === 'they_said'
+                  ? 'Type what the client said…'
+                  : 'Ask your coach privately…'
+              }
+              className="min-h-[42px] flex-1 rounded-2xl border border-white/15 bg-black/35 px-3.5 text-sm text-white placeholder:text-white/45 focus:border-white/40 focus:outline-none"
+            />
+            <button
+              type="submit"
+              disabled={!inputText.trim() || isLoading}
+              aria-label={mode === 'they_said' ? 'Get suggested reply' : 'Ask AI'}
+              className="flex min-h-[42px] min-w-[42px] items-center justify-center rounded-2xl bg-[#4F7CFF] text-white transition-colors hover:bg-[#3F6DF5] disabled:opacity-40 shrink-0"
+            >
+              <Send className="h-4 w-4" aria-hidden="true" />
+            </button>
+          </form>
         </div>
-
-        <form onSubmit={handleSubmit} className="flex items-center gap-2">
-          <input
-            type="text"
-            value={inputText}
-            onChange={(e) => setInputText(e.target.value)}
-            placeholder={
-              mode === 'they_said'
-                ? 'Paste or type what the client said…'
-                : 'Ask your coach privately…'
-            }
-            className="min-h-[42px] flex-1 rounded-xl border border-white/10 bg-[#14181F] px-3.5 text-sm text-white placeholder:text-slate-500 focus:border-[#4F7CFF] focus:outline-none"
-          />
-          <button
-            type="submit"
-            disabled={!inputText.trim() || isLoading}
-            aria-label={mode === 'they_said' ? 'Get suggested reply' : 'Ask AI'}
-            className="flex min-h-[42px] min-w-[42px] items-center justify-center rounded-xl bg-[#4F7CFF] text-white transition-colors hover:bg-[#3F6DF5] disabled:opacity-40 shrink-0"
-          >
-            <Send className="h-4 w-4" />
-          </button>
-        </form>
-      </div>
+      )}
     </aside>
   );
 }
